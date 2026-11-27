@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -46,6 +45,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("IgnisBot")
 
 channels_db: dict[str, dict] = {}
@@ -936,32 +936,6 @@ async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def resilient_polling_loop(app: Application):
-    while True:
-        try:
-            await app.bot.delete_webhook(drop_pending_updates=True)
-            await app.updater.start_polling(
-                allowed_updates=Update.ALL_TYPES,
-                drop_pending_updates=True,
-                error_callback=lambda exc: logger.warning(f"Polling notice: {exc}"),
-            )
-            while app.updater.running:
-                await asyncio.sleep(2)
-        except Conflict:
-            logger.warning("Telegram Conflict detected; retrying polling in 3s...")
-            try:
-                if app.updater.running:
-                    await app.updater.stop()
-            except Exception:
-                pass
-            await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error(f"Polling loop error: {e}")
-            await asyncio.sleep(3)
-
-
 # ==============================================================================
 # WEB SERVER FOR RENDER WEB SERVICE + TELEGRAM BOT RUNNER
 # ==============================================================================
@@ -997,14 +971,20 @@ async def run_all():
 
     await app.initialize()
     await app.start()
-    polling_task = asyncio.create_task(resilient_polling_loop(app))
-    logger.info("Telegram bot started")
+    try:
+        await app.bot.delete_webhook(drop_pending_updates=True)
+        await app.updater.start_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+            error_callback=lambda exc: logger.warning(f"Polling notice: {exc}"),
+        )
+    except Exception as e:
+        logger.warning(f"Initial polling note: {e}")
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
-        polling_task.cancel()
         poller_task.cancel()
         scheduler_task.cancel()
         for ch_key in list(channels_db.keys()):
