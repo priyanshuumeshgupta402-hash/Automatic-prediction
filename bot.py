@@ -884,6 +884,9 @@ async def post_init(app: Application):
 
 
 def main():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     load_channels()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -891,7 +894,7 @@ def main():
     app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker_debug))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
     logger.info("IGNIS Hyper-Precision Telegram Bot started...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None)
 
 
 if __name__ == "__main__":
