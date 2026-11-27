@@ -42,7 +42,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("IgnisFastBot")
+logger = logging.getLogger("IgnisExactFlowBot")
 
 channels_db: dict[str, dict] = {}
 runtime_state: dict[str, dict] = {}
@@ -130,7 +130,7 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# PREDICTION ENGINE
+# PREDICTION ENGINE (REAL HISTORY BASED)
 # ==============================================================================
 def analyze_prediction(history_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
     nums = []
@@ -239,11 +239,6 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
     secondary_pool = [0, 1, 2, 3, 4] if side == "BIG" else [5, 6, 7, 8, 9]
     tail = int(next_period[-1]) if next_period and next_period[-1].isdigit() else 5
 
-    if not nums:
-        n1 = primary_pool[tail % 5]
-        n2 = secondary_pool[(tail + 2) % 5]
-        return {"period": next_period, "side": side, "n1": n1, "n2": n2, "confidence": confidence}
-
     freq12 = Counter(nums[:12])
     freq35 = Counter(nums[:35])
     freq70 = Counter(nums[:70])
@@ -307,31 +302,25 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
     }
 
 
-def fallback_period_from_ist() -> str:
-    now_ist = datetime.now(IST)
-    date_part = now_ist.strftime("%Y%m%d")
-    mins = now_ist.hour * 60 + now_ist.minute + 1
-    return f"{date_part}01{mins:04d}"
-
-
 # ==============================================================================
-# SHARED FAST API POLLER + SENDER
+# SHARED API POLLER + SENDER
 # ==============================================================================
 async def shared_api_poller():
     global latest_history_cache
-    logged_empty_once = False
+    last_log_msg = ""
     while True:
         try:
             if http_session and not http_session.closed:
                 ts = int(datetime.now().timestamp() * 1000)
                 headers = {
-                    "User-Agent": "Mozilla/5.0",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                     "Accept": "application/json, text/plain, */*",
+                    "Referer": "https://draw.ar-lottery01.com/",
                 }
                 async with http_session.get(
                     f"{API_URL}?t={ts}",
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=6),
+                    timeout=aiohttp.ClientTimeout(total=8),
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
@@ -339,20 +328,27 @@ async def shared_api_poller():
                         if isinstance(lst, list) and len(lst) > 0:
                             async with cache_lock:
                                 latest_history_cache = lst
-                            logged_empty_once = False
-                        elif not logged_empty_once:
-                            logger.warning(f"API returned 200 but empty list: {str(data)[:180]}")
-                            logged_empty_once = True
-                    elif not logged_empty_once:
-                        logger.warning(f"API non-200 status: {resp.status}")
-                        logged_empty_once = True
+                            if last_log_msg != "OK":
+                                logger.info(f"API connected! Latest issue: {lst[0].get('issueNumber')}")
+                                last_log_msg = "OK"
+                        else:
+                            msg = f"EMPTY_LIST: {str(data)[:180]}"
+                            if msg != last_log_msg:
+                                logger.warning(msg)
+                                last_log_msg = msg
+                    else:
+                        msg = f"HTTP_{resp.status}"
+                        if msg != last_log_msg:
+                            logger.warning(f"API status {resp.status}")
+                            last_log_msg = msg
         except asyncio.CancelledError:
             break
         except Exception as e:
-            if not logged_empty_once:
-                logger.warning(f"API poll error: {e}")
-                logged_empty_once = True
-        await asyncio.sleep(1.5)
+            msg = f"ERR: {type(e).__name__}: {e}"
+            if msg != last_log_msg:
+                logger.warning(f"API fetch failed -> {msg}")
+                last_log_msg = msg
+        await asyncio.sleep(2)
 
 
 async def get_cached_history() -> list:
@@ -385,7 +381,7 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
 
 
 # ==============================================================================
-# SESSION START / STOP & LIVE PREDICTION LOOP
+# SESSION START / STOP & STRICT STEP-BY-STEP PREDICTION LOOP
 # ==============================================================================
 async def start_channel_session(app: Application, ch_key: str):
     if ch_key not in channels_db:
@@ -408,10 +404,11 @@ async def start_channel_session(app: Application, ch_key: str):
 
     chat_id = cfg["chat_id"]
 
+    # Step 1: Section Start sticker -> Level Chart sticker
     await send_sticker(app.bot, chat_id, "section_start")
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(1.0)
     await send_sticker(app.bot, chat_id, "level_chart")
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(1.0)
 
     if rt["task"] is None or rt["task"].done():
         rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
@@ -441,16 +438,15 @@ async def channel_prediction_loop(app: Application, ch_key: str):
     cfg = channels_db[ch_key]
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
-    waited_cycles = 0
 
     while cfg.get("running"):
         try:
             lst = await get_cached_history()
             if lst:
-                waited_cycles = 0
                 latest_issue = str(lst[0]["issueNumber"])
                 next_period = str(int(latest_issue) + 1)
 
+                # Step 2: Check result of active real prediction from real history
                 active = rt["active_pred"]
                 if active:
                     hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
@@ -485,38 +481,34 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                             )
 
                         rt["active_pred"] = None
+                        await asyncio.sleep(1.2)
 
                         limit = cfg.get("auto_stop_count", 0)
                         if limit > 0 and rt["total_sent"] >= limit:
                             await stop_channel_session(app, ch_key, send_close_sticker=True)
                             return
 
-                if cfg.get("running") and next_period not in rt["posted_periods"] and next_period not in rt["resolved_periods"]:
-                    if not rt["active_pred"] or rt["active_pred"]["period"] != next_period:
-                        pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
-                        rt["active_pred"] = pred
-                        rt["posted_periods"].add(next_period)
-                        if len(rt["posted_periods"]) > 300:
-                            rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
-                        rt["total_sent"] += 1
-                        await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
-            else:
-                waited_cycles += 1
-                if waited_cycles == 6 and not rt["active_pred"]:
-                    fb_period = fallback_period_from_ist()
-                    if fb_period not in rt["posted_periods"]:
-                        pred = analyze_prediction([], fb_period, rt["consec_losses"], rt["streak"])
-                        rt["active_pred"] = pred
-                        rt["posted_periods"].add(fb_period)
-                        rt["total_sent"] += 1
-                        await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
+                # Step 3: Post next real prediction only after previous resolved (or first start)
+                if (
+                    cfg.get("running")
+                    and rt["active_pred"] is None
+                    and next_period not in rt["posted_periods"]
+                    and next_period not in rt["resolved_periods"]
+                ):
+                    pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
+                    rt["active_pred"] = pred
+                    rt["posted_periods"].add(next_period)
+                    if len(rt["posted_periods"]) > 300:
+                        rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
+                    rt["total_sent"] += 1
+                    await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
 
         except asyncio.CancelledError:
             break
         except Exception as e:
             logger.error(f"[{ch_key}] Loop error: {e}")
 
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(2)
 
 
 # ==============================================================================
