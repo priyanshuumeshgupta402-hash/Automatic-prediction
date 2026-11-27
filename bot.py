@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -30,7 +30,7 @@ PORT = int(os.getenv("PORT", "10000"))
 API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
 FIREBASE_DB_URL = "https://babu-3a895-default-rtdb.firebaseio.com"
 DATA_FILE = "channels_data.json"
-STATE_FILE = "runtime_state.json"  # FIX: persist runtime state
+STATE_FILE = "runtime_state.json"
 IST = ZoneInfo("Asia/Kolkata")
 
 STICKERS = {
@@ -54,11 +54,7 @@ admin_ui_state = {"awaiting_channel": False}
 http_session: aiohttp.ClientSession | None = None
 latest_history_cache: list = []
 cache_lock = asyncio.Lock()
-
-# FIX: per-channel locks to prevent start/stop races
 _channel_locks: dict[str, asyncio.Lock] = {}
-
-# FIX: background firebase sync queue
 _firebase_sync_event: asyncio.Event | None = None
 
 
@@ -87,7 +83,6 @@ def _serialize_runtime(rt: dict) -> dict:
 
 
 def save_runtime_state():
-    # FIX: persist runtime so restart doesn't break resolution
     try:
         data = {k: _serialize_runtime(v) for k, v in runtime_state.items()}
         with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -109,7 +104,6 @@ def load_channels():
         channels_db[k]["running"] = False
         ensure_runtime(k)
 
-    # FIX: restore persisted runtime state
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -137,18 +131,16 @@ def save_channels():
     except Exception as e:
         logger.error(f"Failed to save {DATA_FILE}: {e}")
     save_runtime_state()
-    # FIX: signal background syncer instead of fire-and-forget create_task
     if _firebase_sync_event is not None:
         _firebase_sync_event.set()
 
 
 async def firebase_sync_worker():
-    # FIX: proper debounced firebase syncer
     while True:
         try:
             await _firebase_sync_event.wait()
             _firebase_sync_event.clear()
-            await asyncio.sleep(1.5)  # debounce
+            await asyncio.sleep(1.5)
             if http_session is None or http_session.closed:
                 continue
             try:
@@ -342,7 +334,6 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
             + freq70[n] * 1.2
             + follow_counts[n] * 8.0
         )
-
         if jackpot_mode:
             sc += 26.0 if 6 <= gap <= 16 else (gap * 1.5)
         else:
@@ -354,12 +345,10 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
                 sc += 5.0
             else:
                 sc += 11.0
-
         if not is_primary:
             is_odd = (n % 2 != 0)
             if (prefer_odd and is_odd) or (not prefer_odd and not is_odd):
                 sc += 7.5
-
         sc += ((n + tail) % 5) * 0.35
         return sc
 
@@ -424,7 +413,7 @@ async def shared_api_poller():
             if msg != last_log_msg:
                 logger.warning(f"API fetch failed -> {msg}")
                 last_log_msg = msg
-        await asyncio.sleep(2)
+        await asyncio.sleep(1)
 
 
 async def get_cached_history() -> list:
@@ -457,7 +446,7 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
 
 
 # ==============================================================================
-# SESSION START / STOP
+# SESSION START — STICKER ORDER: section_start → level_chart → prediction
 # ==============================================================================
 async def start_channel_session(app: Application, ch_key: str):
     if ch_key not in channels_db:
@@ -471,7 +460,6 @@ async def start_channel_session(app: Application, ch_key: str):
             return
 
         cfg["running"] = True
-        # FIX: preserve stats on manual restart? Reset per original behavior.
         rt["active_pred"] = None
         rt["wins"] = 0
         rt["losses"] = 0
@@ -483,15 +471,22 @@ async def start_channel_session(app: Application, ch_key: str):
 
         chat_id = cfg["chat_id"]
 
+        # STEP 1: Section Start sticker
         await send_sticker(app.bot, chat_id, "section_start")
-        await asyncio.sleep(1.0)
-        await send_sticker(app.bot, chat_id, "level_chart")
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.6)
 
+        # STEP 2: Level Chart sticker
+        await send_sticker(app.bot, chat_id, "level_chart")
+        await asyncio.sleep(0.6)
+
+        # STEP 3: Start loop (first prediction will post immediately)
         if rt["task"] is None or rt["task"].done():
             rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
 
 
+# ==============================================================================
+# SESSION STOP
+# ==============================================================================
 async def stop_channel_session(app: Application, ch_key: str, send_close_sticker: bool = True):
     if ch_key not in channels_db:
         return
@@ -515,98 +510,106 @@ async def stop_channel_session(app: Application, ch_key: str, send_close_sticker
                 pass
 
         if was_running and send_close_sticker:
-            chat_id = cfg["chat_id"]
-            await send_sticker(app.bot, chat_id, "section_close")
+            await send_sticker(app.bot, cfg["chat_id"], "section_close")
 
 
 # ==============================================================================
-# PREDICTION LOOP
+# CORE PREDICTION LOOP — REAL PERIOD, REAL RESULT, NO FIXED WAIT
 # ==============================================================================
 async def channel_prediction_loop(app: Application, ch_key: str):
     cfg = channels_db[ch_key]
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
-    consecutive_errors = 0
+    error_streak = 0
 
     while cfg.get("running"):
         try:
             lst = await get_cached_history()
-            if lst:
+            if not lst:
+                await asyncio.sleep(1)
+                continue
+
+            # ---------- RESOLVE ACTIVE PREDICTION ----------
+            active = rt["active_pred"]
+            if active:
+                hit = next(
+                    (x for x in lst if str(x.get("issueNumber")) == active["period"]),
+                    None,
+                )
+                if hit is None:
+                    # result not out yet
+                    await asyncio.sleep(1)
+                    continue
+
+                if active["period"] not in rt["resolved_periods"]:
+                    rt["resolved_periods"].add(active["period"])
+                    if len(rt["resolved_periods"]) > 300:
+                        rt["resolved_periods"] = set(list(rt["resolved_periods"])[-150:])
+
+                    num = int(hit["number"])
+                    actual_side = "BIG" if num >= 5 else "SMALL"
+
+                    if num == active["n1"] or num == active["n2"]:
+                        rt["jackpots"] += 1
+                        rt["wins"] += 1
+                        rt["streak"] += 1
+                        rt["consec_losses"] = 0
+                        await send_sticker(app.bot, chat_id, "jackpot")
+                    elif actual_side == active["side"]:
+                        rt["wins"] += 1
+                        rt["streak"] += 1
+                        rt["consec_losses"] = 0
+                        await send_sticker(app.bot, chat_id, "win")
+                    else:
+                        rt["losses"] += 1
+                        rt["streak"] = 0
+                        rt["consec_losses"] += 1
+                        await app.bot.send_message(
+                            chat_id=chat_id,
+                            text=f"⚠️ <b>LOSS — NEXT LEVEL {rt['consec_losses'] + 1} MAINTAIN KAREIN</b>",
+                            parse_mode="HTML",
+                        )
+
+                    rt["active_pred"] = None
+                    save_runtime_state()
+
+                    limit = cfg.get("auto_stop_count", 0)
+                    if limit > 0 and rt["total_sent"] >= limit:
+                        await stop_channel_session(app, ch_key, send_close_sticker=True)
+                        return
+
+            # ---------- POST NEXT REAL PREDICTION ----------
+            if cfg.get("running") and rt["active_pred"] is None:
                 latest_issue = str(lst[0]["issueNumber"])
                 next_period = str(int(latest_issue) + 1)
 
-                # Resolve active prediction
-                active = rt["active_pred"]
-                if active:
-                    hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
-                    if hit and active["period"] not in rt["resolved_periods"]:
-                        rt["resolved_periods"].add(active["period"])
-                        if len(rt["resolved_periods"]) > 300:
-                            rt["resolved_periods"] = set(list(rt["resolved_periods"])[-150:])
+                if next_period in rt["posted_periods"] or next_period in rt["resolved_periods"]:
+                    await asyncio.sleep(1)
+                    continue
 
-                        num = int(hit["number"])
-                        actual_side = "BIG" if num >= 5 else "SMALL"
+                pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
+                rt["active_pred"] = pred
+                rt["posted_periods"].add(next_period)
+                if len(rt["posted_periods"]) > 300:
+                    rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
+                rt["total_sent"] += 1
 
-                        if num == active["n1"] or num == active["n2"]:
-                            rt["jackpots"] += 1
-                            rt["wins"] += 1
-                            rt["streak"] += 1
-                            rt["consec_losses"] = 0
-                            await send_sticker(app.bot, chat_id, "jackpot")
-                        elif actual_side == active["side"]:
-                            rt["wins"] += 1
-                            rt["streak"] += 1
-                            rt["consec_losses"] = 0
-                            await send_sticker(app.bot, chat_id, "win")
-                        else:
-                            rt["losses"] += 1
-                            rt["streak"] = 0
-                            rt["consec_losses"] += 1
-                            step_num = rt["consec_losses"] + 1
-                            await app.bot.send_message(
-                                chat_id=chat_id,
-                                text=f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
-                                parse_mode="HTML",
-                            )
+                await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
+                save_runtime_state()
 
-                        rt["active_pred"] = None
-                        save_runtime_state()
-                        await asyncio.sleep(1.2)
-
-                        limit = cfg.get("auto_stop_count", 0)
-                        if limit > 0 and rt["total_sent"] >= limit:
-                            await stop_channel_session(app, ch_key, send_close_sticker=True)
-                            return
-
-                # Post next prediction
-                if (
-                    cfg.get("running")
-                    and rt["active_pred"] is None
-                    and next_period not in rt["posted_periods"]
-                    and next_period not in rt["resolved_periods"]
-                ):
-                    pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
-                    rt["active_pred"] = pred
-                    rt["posted_periods"].add(next_period)
-                    if len(rt["posted_periods"]) > 300:
-                        rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
-                    rt["total_sent"] += 1
-                    await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
-                    save_runtime_state()
-
-            consecutive_errors = 0
+            error_streak = 0
 
         except asyncio.CancelledError:
             break
         except Exception as e:
-            consecutive_errors += 1
-            logger.error(f"[{ch_key}] Loop error ({consecutive_errors}): {e}")
-            if consecutive_errors >= 10:
-                logger.error(f"[{ch_key}] Too many errors, stopping session")
+            error_streak += 1
+            logger.error(f"[{ch_key}] Loop error ({error_streak}): {e}")
+            if error_streak >= 15:
+                logger.error(f"[{ch_key}] too many errors, stopping")
                 await stop_channel_session(app, ch_key, send_close_sticker=True)
                 return
 
-        await asyncio.sleep(2)
+        await asyncio.sleep(1)
 
 
 # ==============================================================================
@@ -618,14 +621,12 @@ async def scheduler_watcher(app: Application):
             now_ist = datetime.now(IST)
             hhmm = now_ist.strftime("%H:%M")
             day_slot = f"{now_ist.strftime('%Y-%m-%d')}_{hhmm}"
-
-            # FIX: prune old slots daily
             today_prefix = now_ist.strftime("%Y-%m-%d")
+
             for ch_key, cfg in list(channels_db.items()):
                 ensure_runtime(ch_key)
                 rt = runtime_state[ch_key]
 
-                # prune triggered_slots for past days
                 if len(rt["triggered_slots"]) > 100:
                     rt["triggered_slots"] = {
                         s for s in rt["triggered_slots"] if s.startswith(today_prefix)
@@ -645,7 +646,7 @@ async def scheduler_watcher(app: Application):
 
 
 # ==============================================================================
-# UI BUILDERS (unchanged from your version — kept identical)
+# UI BUILDERS
 # ==============================================================================
 def build_dashboard_text() -> str:
     now_str = datetime.now(IST).strftime("%I:%M %p IST")
@@ -788,7 +789,7 @@ def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
 
 
 # ==============================================================================
-# HANDLERS (same as before, with ch_start/ch_stop now safe)
+# HANDLERS
 # ==============================================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
