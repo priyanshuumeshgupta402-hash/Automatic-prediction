@@ -42,13 +42,17 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("IgnisWebBot")
+logger = logging.getLogger("IgnisFastBot")
 
 channels_db: dict[str, dict] = {}
 runtime_state: dict[str, dict] = {}
 admin_ui_state = {
     "awaiting_channel": False,
 }
+
+http_session: aiohttp.ClientSession | None = None
+latest_history_cache: list = []
+cache_lock = asyncio.Lock()
 
 
 def load_channels():
@@ -78,14 +82,15 @@ def save_channels():
 
 
 async def sync_to_firebase():
+    if http_session is None or http_session.closed:
+        return
     try:
-        async with aiohttp.ClientSession() as session:
-            url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
-            async with session.put(url, json=channels_db, timeout=8) as resp:
-                if resp.status != 200:
-                    logger.warning(f"Firebase sync status: {resp.status}")
-    except Exception as e:
-        logger.debug(f"Firebase sync skipped: {e}")
+        url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
+        async with http_session.put(url, json=channels_db, timeout=aiohttp.ClientTimeout(total=4)) as resp:
+            if resp.status != 200:
+                logger.warning(f"Firebase sync status: {resp.status}")
+    except Exception:
+        pass
 
 
 def ensure_runtime(ch_key: str):
@@ -93,6 +98,7 @@ def ensure_runtime(ch_key: str):
         runtime_state[ch_key] = {
             "active_pred": None,
             "resolved_periods": set(),
+            "posted_periods": set(),
             "wins": 0,
             "losses": 0,
             "jackpots": 0,
@@ -302,8 +308,36 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
 
 
 # ==============================================================================
-# CHANNEL STICKER & MESSAGE SENDING
+# SHARED FAST API POLLER + SENDER
 # ==============================================================================
+async def shared_api_poller():
+    global latest_history_cache
+    while True:
+        try:
+            if http_session and not http_session.closed:
+                ts = int(datetime.now().timestamp() * 1000)
+                async with http_session.get(
+                    f"{API_URL}?t={ts}",
+                    timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        lst = (data or {}).get("data", {}).get("list")
+                        if isinstance(lst, list) and len(lst) > 0:
+                            async with cache_lock:
+                                latest_history_cache = lst
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+        await asyncio.sleep(1.5)
+
+
+async def get_cached_history() -> list:
+    async with cache_lock:
+        return list(latest_history_cache)
+
+
 async def send_sticker(bot, chat_id, key: str):
     fid = STICKERS.get(key)
     if not fid:
@@ -311,7 +345,7 @@ async def send_sticker(bot, chat_id, key: str):
     try:
         await bot.send_sticker(chat_id=chat_id, sticker=fid)
     except Exception as e:
-        logger.error(f"Failed sending sticker '{key}' to {chat_id}: {e}")
+        logger.error(f"Sticker error ({key}) -> {chat_id}: {e}")
 
 
 async def post_prediction(bot, chat_id, pred: dict, step: int):
@@ -325,17 +359,7 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
     try:
         await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
     except Exception as e:
-        logger.error(f"Failed sending prediction to {chat_id}: {e}")
-
-
-async def fetch_history(session: aiohttp.ClientSession):
-    ts = int(datetime.now().timestamp() * 1000)
-    async with session.get(f"{API_URL}?t={ts}", timeout=10) as resp:
-        if resp.status != 200:
-            return None
-        data = await resp.json()
-        lst = (data or {}).get("data", {}).get("list")
-        return lst if isinstance(lst, list) and len(lst) > 0 else None
+        logger.error(f"Prediction send error -> {chat_id}: {e}")
 
 
 # ==============================================================================
@@ -363,9 +387,9 @@ async def start_channel_session(app: Application, ch_key: str):
     chat_id = cfg["chat_id"]
 
     await send_sticker(app.bot, chat_id, "section_start")
-    await asyncio.sleep(1.2)
+    await asyncio.sleep(0.5)
     await send_sticker(app.bot, chat_id, "level_chart")
-    await asyncio.sleep(1.2)
+    await asyncio.sleep(0.5)
 
     if rt["task"] is None or rt["task"].done():
         rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
@@ -396,68 +420,69 @@ async def channel_prediction_loop(app: Application, ch_key: str):
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
 
-    async with aiohttp.ClientSession() as session:
-        while cfg.get("running"):
-            try:
-                lst = await fetch_history(session)
-                if lst:
-                    latest_issue = str(lst[0]["issueNumber"])
-                    next_period = str(int(latest_issue) + 1)
+    while cfg.get("running"):
+        try:
+            lst = await get_cached_history()
+            if lst:
+                latest_issue = str(lst[0]["issueNumber"])
+                next_period = str(int(latest_issue) + 1)
 
-                    active = rt["active_pred"]
-                    if active:
-                        hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
-                        if hit and active["period"] not in rt["resolved_periods"]:
-                            rt["resolved_periods"].add(active["period"])
-                            if len(rt["resolved_periods"]) > 300:
-                                rt["resolved_periods"] = set(list(rt["resolved_periods"])[-150:])
+                active = rt["active_pred"]
+                if active:
+                    hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
+                    if hit and active["period"] not in rt["resolved_periods"]:
+                        rt["resolved_periods"].add(active["period"])
+                        if len(rt["resolved_periods"]) > 300:
+                            rt["resolved_periods"] = set(list(rt["resolved_periods"])[-150:])
 
-                            num = int(hit["number"])
-                            actual_side = "BIG" if num >= 5 else "SMALL"
+                        num = int(hit["number"])
+                        actual_side = "BIG" if num >= 5 else "SMALL"
 
-                            if num == active["n1"] or num == active["n2"]:
-                                rt["jackpots"] += 1
-                                rt["wins"] += 1
-                                rt["streak"] += 1
-                                rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "jackpot")
-                            elif actual_side == active["side"]:
-                                rt["wins"] += 1
-                                rt["streak"] += 1
-                                rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "win")
-                            else:
-                                rt["losses"] += 1
-                                rt["streak"] = 0
-                                rt["consec_losses"] += 1
-                                step_num = rt["consec_losses"] + 1
-                                await app.bot.send_message(
-                                    chat_id=chat_id,
-                                    text=f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
-                                    parse_mode="HTML",
-                                )
+                        if num == active["n1"] or num == active["n2"]:
+                            rt["jackpots"] += 1
+                            rt["wins"] += 1
+                            rt["streak"] += 1
+                            rt["consec_losses"] = 0
+                            await send_sticker(app.bot, chat_id, "jackpot")
+                        elif actual_side == active["side"]:
+                            rt["wins"] += 1
+                            rt["streak"] += 1
+                            rt["consec_losses"] = 0
+                            await send_sticker(app.bot, chat_id, "win")
+                        else:
+                            rt["losses"] += 1
+                            rt["streak"] = 0
+                            rt["consec_losses"] += 1
+                            step_num = rt["consec_losses"] + 1
+                            await app.bot.send_message(
+                                chat_id=chat_id,
+                                text=f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
+                                parse_mode="HTML",
+                            )
 
-                            rt["active_pred"] = None
-                            await asyncio.sleep(1.5)
+                        rt["active_pred"] = None
 
-                            limit = cfg.get("auto_stop_count", 0)
-                            if limit > 0 and rt["total_sent"] >= limit:
-                                await stop_channel_session(app, ch_key, send_close_sticker=True)
-                                return
+                        limit = cfg.get("auto_stop_count", 0)
+                        if limit > 0 and rt["total_sent"] >= limit:
+                            await stop_channel_session(app, ch_key, send_close_sticker=True)
+                            return
 
-                    if cfg.get("running") and (not rt["active_pred"] or rt["active_pred"]["period"] != next_period):
-                        if next_period not in rt["resolved_periods"]:
-                            pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
-                            rt["active_pred"] = pred
-                            rt["total_sent"] += 1
-                            await post_prediction(app, chat_id, pred, rt["consec_losses"] + 1)
+                if cfg.get("running") and next_period not in rt["posted_periods"] and next_period not in rt["resolved_periods"]:
+                    if not rt["active_pred"] or rt["active_pred"]["period"] != next_period:
+                        pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
+                        rt["active_pred"] = pred
+                        rt["posted_periods"].add(next_period)
+                        if len(rt["posted_periods"]) > 300:
+                            rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
+                        rt["total_sent"] += 1
+                        await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
 
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"[{ch_key}] Prediction loop error: {e}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"[{ch_key}] Loop error: {e}")
 
-            await asyncio.sleep(2)
+        await asyncio.sleep(1.5)
 
 
 # ==============================================================================
@@ -481,10 +506,10 @@ async def scheduler_watcher(app: Application):
                     and day_slot not in rt["triggered_slots"]
                 ):
                     rt["triggered_slots"].add(day_slot)
-                    await start_channel_session(app, ch_key)
+                    asyncio.create_task(start_channel_session(app, ch_key))
         except Exception as e:
             logger.error(f"Scheduler error: {e}")
-        await asyncio.sleep(5)
+        await asyncio.sleep(3)
 
 
 # ==============================================================================
@@ -678,12 +703,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "ch_start":
         ch_key = parts[1]
         if ch_key in channels_db:
-            await start_channel_session(context.application, ch_key)
+            asyncio.create_task(start_channel_session(context.application, ch_key))
+            await asyncio.sleep(0.3)
             await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "ch_stop":
         ch_key = parts[1]
         if ch_key in channels_db:
-            await stop_channel_session(context.application, ch_key, send_close_sticker=True)
+            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
+            await asyncio.sleep(0.3)
             await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "ch_del":
         ch_key = parts[1]
@@ -728,11 +755,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "all_start":
         for ch_key in list(channels_db.keys()):
-            await start_channel_session(context.application, ch_key)
+            asyncio.create_task(start_channel_session(context.application, ch_key))
+        await asyncio.sleep(0.3)
         await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
     elif action == "all_stop":
         for ch_key in list(channels_db.keys()):
-            await stop_channel_session(context.application, ch_key, send_close_sticker=True)
+            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
+        await asyncio.sleep(0.3)
         await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
 
 
@@ -792,7 +821,11 @@ async def health_handler(request):
 
 
 async def run_all():
+    global http_session
     load_channels()
+
+    connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+    http_session = aiohttp.ClientSession(connector=connector)
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -810,20 +843,28 @@ async def run_all():
     await site.start()
     logger.info(f"HTTP server listening on port {PORT}")
 
+    poller_task = asyncio.create_task(shared_api_poller())
+    scheduler_task = asyncio.create_task(scheduler_watcher(app))
+
     await app.initialize()
     await app.start()
-    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
-    asyncio.create_task(scheduler_watcher(app))
+    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
     logger.info("Telegram bot polling started")
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
+        poller_task.cancel()
+        scheduler_task.cancel()
+        for ch_key in list(channels_db.keys()):
+            await stop_channel_session(app, ch_key, send_close_sticker=False)
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
         await runner.cleanup()
+        if http_session and not http_session.closed:
+            await http_session.close()
 
 
 if __name__ == "__main__":
