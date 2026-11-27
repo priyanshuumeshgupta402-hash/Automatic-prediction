@@ -261,7 +261,7 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
             last_seen[n] = idx
 
     follow_counts = Counter()
-    latest_digit = nums[0]
+    latest_digit = nums[0] if nums else 0
     for i in range(1, len(nums) - 1):
         if nums[i + 1] == latest_digit:
             follow_counts[nums[i]] += 1
@@ -381,6 +381,7 @@ async def shared_api_poller():
 
 
 async def get_cached_history() -> list:
+    global latest_history_cache
     async with cache_lock:
         lst = list(latest_history_cache)
     if lst:
@@ -440,7 +441,6 @@ async def start_channel_session(app: Application, ch_key: str):
 
     chat_id = cfg["chat_id"]
 
-    # 1. Section Start sticker -> Level Chart sticker
     await send_sticker(app.bot, chat_id, "section_start")
     await asyncio.sleep(0.8)
     await send_sticker(app.bot, chat_id, "level_chart")
