@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
+import math
 import os
-from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -26,6 +26,9 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
 API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
+POLL_MS = 2.0
+MAX_ROWS = 60
+
 FIREBASE_DB_URL = "https://babu-3a895-default-rtdb.firebaseio.com"
 DATA_FILE = "channels_data.json"
 IST = ZoneInfo("Asia/Kolkata")
@@ -134,182 +137,215 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# PREDICTION ENGINE (REAL HISTORY BASED)
+# IGNIS ULTRA-PRECISION ENGINE V2 (PORTED FROM HTML)
 # ==============================================================================
-def analyze_prediction(history_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
-    nums = []
-    for item in history_list[:80]:
+def compute_optimized_numbers(history: list[int], bet_type: str, period: str, jackpot_mode: bool = False) -> dict:
+    primary_pool = [5, 6, 7, 8, 9] if bet_type == "BIG" else [0, 1, 2, 3, 4]
+    secondary_pool = [0, 1, 2, 3, 4] if bet_type == "BIG" else [5, 6, 7, 8, 9]
+
+    try:
+        period_tail = int(int(period) % 10)
+    except Exception:
+        period_tail = 5
+
+    if not history:
+        n1 = primary_pool[period_tail % len(primary_pool)]
+        n2 = secondary_pool[(period_tail + 2) % len(secondary_pool)]
+        return {"n1": n1, "n2": n2}
+
+    recent_freq: dict[int, int] = {}
+    mid_freq: dict[int, int] = {}
+    for n in history[:15]:
+        recent_freq[n] = recent_freq.get(n, 0) + 1
+    for n in history[:50]:
+        mid_freq[n] = mid_freq.get(n, 0) + 1
+
+    last_seen_map: dict[int, int] = {}
+    for idx, n in enumerate(history):
+        if n not in last_seen_map:
+            last_seen_map[n] = idx
+
+    recent_even_count = sum(1 for n in history[:8] if n % 2 == 0)
+    prefer_odd_for_balance = recent_even_count >= 5
+
+    def score_candidate(n: int, is_primary: bool) -> float:
+        score = 0.0
+        r_freq = recent_freq.get(n, 0)
+        m_freq = mid_freq.get(n, 0)
+        gap = last_seen_map.get(n, 25)
+
+        score += r_freq * 7 + m_freq * 2.5
+
+        if jackpot_mode:
+            score += 24 if gap >= 6 else gap * 2
+        else:
+            if 2 <= gap <= 8:
+                score += 22
+            elif gap == 1:
+                score += 8
+            else:
+                score += 12
+
+        if not is_primary:
+            is_odd = (n % 2) != 0
+            if (prefer_odd_for_balance and is_odd) or (not prefer_odd_for_balance and not is_odd):
+                score += 6
+
+        score += ((n + period_tail) % 5) * 0.4
+        return score
+
+    primary_ranked = sorted(primary_pool, key=lambda num: score_candidate(num, True), reverse=True)
+    secondary_ranked = sorted(secondary_pool, key=lambda num: score_candidate(num, False), reverse=True)
+
+    n1 = primary_ranked[0]
+    n2 = secondary_ranked[0]
+    if n1 == n2 and len(secondary_ranked) > 1:
+        n2 = secondary_ranked[1]
+
+    return {"n1": n1, "n2": n2}
+
+
+def make_pred_result(
+    period: str,
+    bet_type: str,
+    nums: dict,
+    confidence: int,
+    label: str,
+    note: str = "",
+    streak: int = 0,
+    jackpot: bool = False,
+) -> dict:
+    n1 = nums.get("n1", 5)
+    n2 = nums.get("n2", 2)
+    return {
+        "period": period,
+        "betType": bet_type,
+        "n1": n1 if isinstance(n1, int) else 5,
+        "n2": n2 if isinstance(n2, int) else 2,
+        "confidence": int(round(confidence)),
+        "label": label,
+        "note": note,
+        "streak": streak,
+        "jackpotMode": bool(jackpot),
+    }
+
+
+def ultra_precision_analyze(
+    raw_list: list,
+    next_period: str,
+    consecutive_losses: int,
+    win_streak: int,
+) -> dict:
+    history: list[int] = []
+    for item in raw_list[:MAX_ROWS]:
         raw_num = item.get("number") if item.get("number") is not None else item.get("openNumber")
         try:
             n = int(str(raw_num).strip())
             if 0 <= n <= 9:
-                nums.append(n)
+                history.append(n)
         except (TypeError, ValueError):
             continue
 
-    types = ["BIG" if n >= 5 else "SMALL" for n in nums]
+    types = ["BIG" if n >= 5 else "SMALL" for n in history]
 
-    if len(types) < 5:
-        side = "BIG" if (not types or types[0] == "SMALL") else "SMALL"
-        confidence = 89
-    else:
-        scores = {"BIG": 0.0, "SMALL": 0.0}
+    if len(types) < 4:
+        fallback_side = "BIG" if (types and types[0] == "SMALL") else "SMALL"
+        return make_pred_result(
+            next_period,
+            fallback_side,
+            compute_optimized_numbers(history, fallback_side, next_period, False),
+            90,
+            "⚡ CALIBRATING STREAM — " + fallback_side,
+            note="INITIALIZING MULTI-SIGNAL MATRIX",
+            streak=len(types),
+        )
 
-        for idx, t in enumerate(types[:24]):
-            w_short = (0.82 ** idx) * 1.6 if idx < 8 else 0.0
-            w_mid = (0.91 ** idx) * 1.1
-            scores[t] += (w_short + w_mid)
+    last, prev1, prev2, prev3 = types[0], types[1], types[2], types[3]
 
-        pat2 = (types[1], types[0])
-        trans2 = Counter()
-        for i in range(1, len(types) - 2):
-            if (types[i + 1], types[i]) == pat2:
-                trans2[types[i - 1]] += 1
-        if sum(trans2.values()) >= 2:
-            total2 = sum(trans2.values())
-            scores["BIG"] += (trans2["BIG"] / total2) * 14.0
-            scores["SMALL"] += (trans2["SMALL"] / total2) * 14.0
+    current_streak = 1
+    for t in types[1:]:
+        if t == last:
+            current_streak += 1
+        else:
+            break
 
-        pat3 = (types[2], types[1], types[0])
-        trans3 = Counter()
-        for i in range(1, len(types) - 3):
-            if (types[i + 2], types[i + 1], types[i]) == pat3:
-                trans3[types[i - 1]] += 1
-        if sum(trans3.values()) >= 1:
-            total3 = sum(trans3.values())
-            scores["BIG"] += (trans3["BIG"] / total3) * 16.0
-            scores["SMALL"] += (trans3["SMALL"] / total3) * 16.0
+    big_weight = 0.0
+    small_weight = 0.0
+    for idx, t in enumerate(types[:18]):
+        w = math.pow(0.86, idx) * 10
+        if t == "BIG":
+            big_weight += w
+        else:
+            small_weight += w
 
-        last = types[0]
+    side_scores = {"BIG": big_weight, "SMALL": small_weight}
+    pattern_tag = "WEIGHTED MOMENTUM"
+    pattern_boost = 0
+
+    is_alternating_3 = (last != prev1) and (prev1 != prev2)
+    is_alternating_4 = is_alternating_3 and (prev2 != prev3)
+
+    if current_streak >= 5:
         opp = "SMALL" if last == "BIG" else "BIG"
-        current_streak = 1
-        for t in types[1:]:
-            if t == last:
-                current_streak += 1
-            else:
-                break
+        side_scores[opp] += 6.5
+        side_scores[last] += 3.0
+        pattern_tag = "EXTENDED STREAK REVERSION"
+        pattern_boost = 3
+    elif current_streak >= 3:
+        side_scores[last] += 8.5
+        pattern_tag = "STREAK CONTINUITY"
+        pattern_boost = 4
+    elif is_alternating_4:
+        next_alt = "SMALL" if last == "BIG" else "BIG"
+        side_scores[next_alt] += 9.0
+        pattern_tag = "ALTERNATING RHYTHM"
+        pattern_boost = 4
+    elif is_alternating_3:
+        next_alt = "SMALL" if last == "BIG" else "BIG"
+        side_scores[next_alt] += 5.5
+        pattern_tag = "ZIG-ZAG SHIFT"
+        pattern_boost = 2
+    else:
+        side_scores[last] += 4.0
+        pattern_tag = "HARMONIC FLOW"
+        pattern_boost = 2
 
-        is_alt4 = (types[0] != types[1]) and (types[1] != types[2]) and (types[2] != types[3])
-        is_alt3 = (types[0] != types[1]) and (types[1] != types[2])
-        is_double_pair = (
-            len(types) >= 4
-            and types[0] == types[1]
-            and types[1] != types[2]
-            and types[2] == types[3]
-        )
+    predicted_side = "BIG" if side_scores["BIG"] >= side_scores["SMALL"] else "SMALL"
+    label = "🔥 ULTRA PRECISION — " + predicted_side
 
-        if current_streak >= 6:
-            scores[opp] += 15.0
-        elif current_streak == 5:
-            scores[opp] += 10.5
-            scores[last] += 3.0
-        elif current_streak in (3, 4):
-            scores[last] += 11.5
-        elif is_alt4:
-            scores[opp] += 13.0
-        elif is_double_pair:
-            scores[opp] += 11.0
-        elif is_alt3:
-            scores[opp] += 7.5
-        else:
-            scores[last] += 4.5
+    if consecutive_losses == 1:
+        recent_big = sum(1 for t in types[:6] if t == "BIG")
+        predicted_side = "BIG" if recent_big >= 3 else "SMALL"
+        pattern_boost += 3
+        label = "⚡ RECOVERY SHIELD [L1] — " + predicted_side
+    elif consecutive_losses >= 2:
+        recent_big = sum(1 for t in types[:8] if t == "BIG")
+        predicted_side = "BIG" if recent_big >= 4 else "SMALL"
+        pattern_boost += 4
+        label = "🛡️ DEEP SHIELD [L2+] — " + predicted_side
 
-        win30 = types[:30]
-        big_ratio = win30.count("BIG") / len(win30)
-        if big_ratio >= 0.67:
-            scores["SMALL"] += (big_ratio - 0.5) * 26.0
-        elif big_ratio <= 0.33:
-            scores["BIG"] += (0.5 - big_ratio) * 26.0
+    jackpot_mode = (win_streak >= 2 and consecutive_losses == 0)
+    if jackpot_mode:
+        label = "🔥 STREAK MULTIPLIER — " + predicted_side
 
-        avg_num_recent = sum(nums[:6]) / min(6, len(nums))
-        if avg_num_recent >= 6.2:
-            scores["SMALL"] += 5.5
-        elif avg_num_recent <= 2.8:
-            scores["BIG"] += 5.5
+    total_score = max(1.0, side_scores["BIG"] + side_scores["SMALL"])
+    margin_ratio = abs(side_scores["BIG"] - side_scores["SMALL"]) / total_score
+    raw_confidence = 88 + min(8.0, margin_ratio * 24) + pattern_boost
+    confidence = max(88, min(98, round(raw_confidence)))
 
-        if consec_losses == 1:
-            recent6_big = types[:6].count("BIG")
-            if recent6_big >= 4:
-                scores["BIG"] += 9.0
-            elif recent6_big <= 2:
-                scores["SMALL"] += 9.0
-        elif consec_losses >= 2:
-            recent5_big = types[:5].count("BIG")
-            if recent5_big >= 3:
-                scores["BIG"] += 13.0
-            else:
-                scores["SMALL"] += 13.0
+    nums = compute_optimized_numbers(history, predicted_side, next_period, jackpot_mode)
+    note = f"{pattern_tag} · {confidence}% INDEX"
 
-        side = "BIG" if scores["BIG"] >= scores["SMALL"] else "SMALL"
-        total_s = max(1.0, scores["BIG"] + scores["SMALL"])
-        edge = abs(scores["BIG"] - scores["SMALL"]) / total_s
-        confidence = max(89, min(98, round(89 + edge * 28)))
-
-    primary_pool = [5, 6, 7, 8, 9] if side == "BIG" else [0, 1, 2, 3, 4]
-    secondary_pool = [0, 1, 2, 3, 4] if side == "BIG" else [5, 6, 7, 8, 9]
-    tail = int(next_period[-1]) if next_period and next_period[-1].isdigit() else 5
-
-    freq12 = Counter(nums[:12])
-    freq35 = Counter(nums[:35])
-    freq70 = Counter(nums[:70])
-
-    last_seen = {}
-    for idx, n in enumerate(nums):
-        if n not in last_seen:
-            last_seen[n] = idx
-
-    follow_counts = Counter()
-    latest_digit = nums[0] if nums else 0
-    for i in range(1, len(nums) - 1):
-        if nums[i + 1] == latest_digit:
-            follow_counts[nums[i]] += 1
-
-    recent_even = sum(1 for n in nums[:8] if n % 2 == 0)
-    prefer_odd = recent_even >= 5
-    jackpot_mode = (win_streak >= 2 and consec_losses == 0)
-
-    def score_number(n: int, is_primary: bool) -> float:
-        gap = last_seen.get(n, 30)
-        sc = (
-            freq12[n] * 6.5
-            + freq35[n] * 3.0
-            + freq70[n] * 1.2
-            + follow_counts[n] * 8.0
-        )
-
-        if jackpot_mode:
-            sc += 26.0 if 6 <= gap <= 16 else (gap * 1.5)
-        else:
-            if 3 <= gap <= 9:
-                sc += 24.0
-            elif gap in (2, 10, 11):
-                sc += 15.0
-            elif gap == 1:
-                sc += 5.0
-            else:
-                sc += 11.0
-
-        if not is_primary:
-            is_odd = (n % 2 != 0)
-            if (prefer_odd and is_odd) or (not prefer_odd and not is_odd):
-                sc += 7.5
-
-        sc += ((n + tail) % 5) * 0.35
-        return sc
-
-    p_ranked = sorted(primary_pool, key=lambda x: score_number(x, True), reverse=True)
-    s_ranked = sorted(secondary_pool, key=lambda x: score_number(x, False), reverse=True)
-
-    n1 = p_ranked[0]
-    n2 = s_ranked[0] if s_ranked[0] != n1 else s_ranked[1]
-
-    return {
-        "period": next_period,
-        "side": side,
-        "n1": n1,
-        "n2": n2,
-        "confidence": confidence,
-    }
+    return make_pred_result(
+        next_period,
+        predicted_side,
+        nums,
+        confidence,
+        label,
+        note=note,
+        streak=current_streak,
+        jackpot=jackpot_mode,
+    )
 
 
 def extract_history_list(data: dict) -> list:
@@ -390,7 +426,7 @@ async def shared_api_poller():
             break
         except Exception as e:
             logger.error(f"Poller error: {e}")
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(POLL_MS)
 
 
 async def get_cached_history() -> list:
@@ -421,8 +457,8 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
     level_tag = f"  |  ⚡ LEVEL {step}" if step > 1 else ""
     text = (
         f"‼️ <b>PERIOD NO - {short_p}</b>{level_tag}\n\n"
-        f"📈 <b>{pred['side']}</b>  ➔  <b>{pred['n1']} , {pred['n2']}</b>\n"
-        f"🎯 <i>Accuracy Index: {pred.get('confidence', 92)}%</i>"
+        f"📈 <b>{pred['betType']}</b>  ➔  <b>{pred['n1']} , {pred['n2']}</b>\n"
+        f"🎯 <i>Accuracy Index: {pred.get('confidence', 90)}%</i>"
     )
     try:
         await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
@@ -502,18 +538,20 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                         num = get_number_int(hit) if hit else None
                         if hit and num is not None and active["period"] not in rt["resolved_periods"]:
                             rt["resolved_periods"].add(active["period"])
-                            if len(rt["resolved_periods"]) > 300:
-                                rt["resolved_periods"] = set(list(rt["resolved_periods"])[-150:])
+                            if len(rt["resolved_periods"]) > 400:
+                                rt["resolved_periods"] = set(list(rt["resolved_periods"])[-200:])
 
                             actual_side = "BIG" if num >= 5 else "SMALL"
+                            is_jp = (num == active["n1"] or num == active["n2"])
+                            hit_side = (active["betType"] == actual_side)
 
-                            if num == active["n1"] or num == active["n2"]:
+                            if is_jp:
                                 rt["jackpots"] += 1
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
                                 await send_sticker(app.bot, chat_id, "jackpot")
-                            elif actual_side == active["side"]:
+                            elif hit_side:
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
@@ -543,11 +581,16 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                         and next_period not in rt["posted_periods"]
                         and next_period not in rt["resolved_periods"]
                     ):
-                        pred = analyze_prediction(lst, next_period, rt["consec_losses"], rt["streak"])
+                        pred = ultra_precision_analyze(
+                            lst,
+                            next_period,
+                            rt["consec_losses"],
+                            rt["streak"],
+                        )
                         rt["active_pred"] = pred
                         rt["posted_periods"].add(next_period)
-                        if len(rt["posted_periods"]) > 300:
-                            rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
+                        if len(rt["posted_periods"]) > 400:
+                            rt["posted_periods"] = set(list(rt["posted_periods"])[-200:])
                         rt["total_sent"] += 1
                         await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
 
