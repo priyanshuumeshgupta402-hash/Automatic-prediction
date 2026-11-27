@@ -20,11 +20,9 @@ from telegram.ext import (
 )
 
 # ==============================================================================
-# CONFIGURATION
+# CONFIGURATION (FALLBACK ADDED)
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN env var is required")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9051976303:AAGktQ7EhO7r7Gqu_LQZS-9gfJTZXa6NR_g")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
@@ -313,7 +311,7 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
         logger.error(f"❌ Prediction send error -> {chat_id}: {e}")
 
 # ==============================================================================
-# SESSION START & LOOP (NO SILENT FAILURES)
+# SESSION START & LOOP
 # ==============================================================================
 async def start_channel_session(app: Application, ch_key: str):
     if ch_key not in channels_db: return
@@ -361,14 +359,12 @@ async def channel_prediction_loop(app: Application, ch_key: str):
     logger.info(f"🔄 Loop started for {ch_key}")
     while cfg.get("running"):
         try:
-            # 1. API Check
             lst = await get_cached_history()
             if not lst:
                 logger.warning(f"⏳ Waiting for API data ({ch_key})...")
                 await asyncio.sleep(2)
                 continue
 
-            # 2. Resolve Active
             active = rt["active_pred"]
             if active:
                 hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
@@ -393,9 +389,8 @@ async def channel_prediction_loop(app: Application, ch_key: str):
 
                     rt["active_pred"] = None
                     save_runtime_state()
-                    await asyncio.sleep(1) # Small gap before next prediction
+                    await asyncio.sleep(1)
 
-            # 3. Post Next Prediction
             if cfg.get("running") and rt["active_pred"] is None:
                 latest_issue = str(lst[0]["issueNumber"])
                 next_period = str(int(latest_issue) + 1)
@@ -424,7 +419,7 @@ async def channel_prediction_loop(app: Application, ch_key: str):
         await asyncio.sleep(1)
 
 # ==============================================================================
-# SCHEDULER & UI (Keep exactly as before, it was working)
+# SCHEDULER & UI
 # ==============================================================================
 async def scheduler_watcher(app: Application):
     while True:
