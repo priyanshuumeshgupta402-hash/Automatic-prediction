@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -21,13 +21,16 @@ from telegram.ext import (
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9051976303:AAGktQ7EhO7r7Gqu_LQZS-9gfJTZXa6NR_g")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN env var is required")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
 API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
 FIREBASE_DB_URL = "https://babu-3a895-default-rtdb.firebaseio.com"
 DATA_FILE = "channels_data.json"
+STATE_FILE = "runtime_state.json"  # FIX: persist runtime state
 IST = ZoneInfo("Asia/Kolkata")
 
 STICKERS = {
@@ -46,13 +49,51 @@ logger = logging.getLogger("IgnisExactFlowBot")
 
 channels_db: dict[str, dict] = {}
 runtime_state: dict[str, dict] = {}
-admin_ui_state = {
-    "awaiting_channel": False,
-}
+admin_ui_state = {"awaiting_channel": False}
 
 http_session: aiohttp.ClientSession | None = None
 latest_history_cache: list = []
 cache_lock = asyncio.Lock()
+
+# FIX: per-channel locks to prevent start/stop races
+_channel_locks: dict[str, asyncio.Lock] = {}
+
+# FIX: background firebase sync queue
+_firebase_sync_event: asyncio.Event | None = None
+
+
+def _lock_for(ch_key: str) -> asyncio.Lock:
+    if ch_key not in _channel_locks:
+        _channel_locks[ch_key] = asyncio.Lock()
+    return _channel_locks[ch_key]
+
+
+# ==============================================================================
+# PERSISTENCE
+# ==============================================================================
+def _serialize_runtime(rt: dict) -> dict:
+    return {
+        "wins": rt["wins"],
+        "losses": rt["losses"],
+        "jackpots": rt["jackpots"],
+        "streak": rt["streak"],
+        "consec_losses": rt["consec_losses"],
+        "total_sent": rt["total_sent"],
+        "active_pred": rt["active_pred"],
+        "resolved_periods": list(rt["resolved_periods"])[-150:],
+        "posted_periods": list(rt["posted_periods"])[-150:],
+        "triggered_slots": list(rt["triggered_slots"])[-50:],
+    }
+
+
+def save_runtime_state():
+    # FIX: persist runtime so restart doesn't break resolution
+    try:
+        data = {k: _serialize_runtime(v) for k, v in runtime_state.items()}
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"Failed to save {STATE_FILE}: {e}")
 
 
 def load_channels():
@@ -68,6 +109,26 @@ def load_channels():
         channels_db[k]["running"] = False
         ensure_runtime(k)
 
+    # FIX: restore persisted runtime state
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            for ch_key, s in saved.items():
+                if ch_key not in runtime_state:
+                    continue
+                rt = runtime_state[ch_key]
+                for field in ("wins", "losses", "jackpots", "streak",
+                              "consec_losses", "total_sent"):
+                    if field in s:
+                        rt[field] = s[field]
+                rt["active_pred"] = s.get("active_pred")
+                rt["resolved_periods"] = set(s.get("resolved_periods", []))
+                rt["posted_periods"] = set(s.get("posted_periods", []))
+                rt["triggered_slots"] = set(s.get("triggered_slots", []))
+        except Exception as e:
+            logger.error(f"Failed to load {STATE_FILE}: {e}")
+
 
 def save_channels():
     try:
@@ -75,22 +136,36 @@ def save_channels():
             json.dump(channels_db, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Failed to save {DATA_FILE}: {e}")
-    try:
-        asyncio.create_task(sync_to_firebase())
-    except RuntimeError:
-        pass
+    save_runtime_state()
+    # FIX: signal background syncer instead of fire-and-forget create_task
+    if _firebase_sync_event is not None:
+        _firebase_sync_event.set()
 
 
-async def sync_to_firebase():
-    if http_session is None or http_session.closed:
-        return
-    try:
-        url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
-        async with http_session.put(url, json=channels_db, timeout=aiohttp.ClientTimeout(total=4)) as resp:
-            if resp.status != 200:
-                logger.warning(f"Firebase sync status: {resp.status}")
-    except Exception:
-        pass
+async def firebase_sync_worker():
+    # FIX: proper debounced firebase syncer
+    while True:
+        try:
+            await _firebase_sync_event.wait()
+            _firebase_sync_event.clear()
+            await asyncio.sleep(1.5)  # debounce
+            if http_session is None or http_session.closed:
+                continue
+            try:
+                url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
+                async with http_session.put(
+                    url, json=channels_db,
+                    timeout=aiohttp.ClientTimeout(total=6)
+                ) as resp:
+                    if resp.status != 200:
+                        logger.warning(f"Firebase sync status: {resp.status}")
+            except Exception as e:
+                logger.debug(f"Firebase sync failed: {e}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Firebase worker error: {e}")
+            await asyncio.sleep(2)
 
 
 def ensure_runtime(ch_key: str):
@@ -130,7 +205,7 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# PREDICTION ENGINE (REAL HISTORY BASED)
+# PREDICTION ENGINE
 # ==============================================================================
 def analyze_prediction(history_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
     nums = []
@@ -249,10 +324,11 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
             last_seen[n] = idx
 
     follow_counts = Counter()
-    latest_digit = nums[0]
-    for i in range(1, len(nums) - 1):
-        if nums[i + 1] == latest_digit:
-            follow_counts[nums[i]] += 1
+    if nums:
+        latest_digit = nums[0]
+        for i in range(1, len(nums) - 1):
+            if nums[i + 1] == latest_digit:
+                follow_counts[nums[i]] += 1
 
     recent_even = sum(1 for n in nums[:8] if n % 2 == 0)
     prefer_odd = recent_even >= 5
@@ -303,7 +379,7 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
 
 
 # ==============================================================================
-# SHARED API POLLER + SENDER
+# API POLLER + SENDER
 # ==============================================================================
 async def shared_api_poller():
     global latest_history_cache
@@ -381,63 +457,76 @@ async def post_prediction(bot, chat_id, pred: dict, step: int):
 
 
 # ==============================================================================
-# SESSION START / STOP & STRICT STEP-BY-STEP PREDICTION LOOP
+# SESSION START / STOP
 # ==============================================================================
 async def start_channel_session(app: Application, ch_key: str):
     if ch_key not in channels_db:
         return
-    cfg = channels_db[ch_key]
-    ensure_runtime(ch_key)
-    rt = runtime_state[ch_key]
+    async with _lock_for(ch_key):
+        cfg = channels_db[ch_key]
+        ensure_runtime(ch_key)
+        rt = runtime_state[ch_key]
 
-    if cfg.get("running"):
-        return
+        if cfg.get("running"):
+            return
 
-    cfg["running"] = True
-    rt["active_pred"] = None
-    rt["wins"] = 0
-    rt["losses"] = 0
-    rt["jackpots"] = 0
-    rt["streak"] = 0
-    rt["consec_losses"] = 0
-    rt["total_sent"] = 0
+        cfg["running"] = True
+        # FIX: preserve stats on manual restart? Reset per original behavior.
+        rt["active_pred"] = None
+        rt["wins"] = 0
+        rt["losses"] = 0
+        rt["jackpots"] = 0
+        rt["streak"] = 0
+        rt["consec_losses"] = 0
+        rt["total_sent"] = 0
+        save_runtime_state()
 
-    chat_id = cfg["chat_id"]
+        chat_id = cfg["chat_id"]
 
-    # Step 1: Section Start sticker -> Level Chart sticker
-    await send_sticker(app.bot, chat_id, "section_start")
-    await asyncio.sleep(1.0)
-    await send_sticker(app.bot, chat_id, "level_chart")
-    await asyncio.sleep(1.0)
+        await send_sticker(app.bot, chat_id, "section_start")
+        await asyncio.sleep(1.0)
+        await send_sticker(app.bot, chat_id, "level_chart")
+        await asyncio.sleep(1.0)
 
-    if rt["task"] is None or rt["task"].done():
-        rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
+        if rt["task"] is None or rt["task"].done():
+            rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
 
 
 async def stop_channel_session(app: Application, ch_key: str, send_close_sticker: bool = True):
     if ch_key not in channels_db:
         return
-    cfg = channels_db[ch_key]
-    ensure_runtime(ch_key)
-    rt = runtime_state[ch_key]
+    async with _lock_for(ch_key):
+        cfg = channels_db[ch_key]
+        ensure_runtime(ch_key)
+        rt = runtime_state[ch_key]
 
-    was_running = cfg.get("running", False)
-    cfg["running"] = False
-    rt["active_pred"] = None
+        was_running = cfg.get("running", False)
+        cfg["running"] = False
+        rt["active_pred"] = None
+        save_runtime_state()
 
-    if rt["task"] and not rt["task"].done():
-        rt["task"].cancel()
+        task = rt.get("task")
         rt["task"] = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
 
-    if was_running and send_close_sticker:
-        chat_id = cfg["chat_id"]
-        await send_sticker(app.bot, chat_id, "section_close")
+        if was_running and send_close_sticker:
+            chat_id = cfg["chat_id"]
+            await send_sticker(app.bot, chat_id, "section_close")
 
 
+# ==============================================================================
+# PREDICTION LOOP
+# ==============================================================================
 async def channel_prediction_loop(app: Application, ch_key: str):
     cfg = channels_db[ch_key]
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
+    consecutive_errors = 0
 
     while cfg.get("running"):
         try:
@@ -446,7 +535,7 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                 latest_issue = str(lst[0]["issueNumber"])
                 next_period = str(int(latest_issue) + 1)
 
-                # Step 2: Check result of active real prediction from real history
+                # Resolve active prediction
                 active = rt["active_pred"]
                 if active:
                     hit = next((x for x in lst if str(x.get("issueNumber")) == active["period"]), None)
@@ -481,6 +570,7 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                             )
 
                         rt["active_pred"] = None
+                        save_runtime_state()
                         await asyncio.sleep(1.2)
 
                         limit = cfg.get("auto_stop_count", 0)
@@ -488,7 +578,7 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                             await stop_channel_session(app, ch_key, send_close_sticker=True)
                             return
 
-                # Step 3: Post next real prediction only after previous resolved (or first start)
+                # Post next prediction
                 if (
                     cfg.get("running")
                     and rt["active_pred"] is None
@@ -502,17 +592,25 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                         rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
                     rt["total_sent"] += 1
                     await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
+                    save_runtime_state()
+
+            consecutive_errors = 0
 
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.error(f"[{ch_key}] Loop error: {e}")
+            consecutive_errors += 1
+            logger.error(f"[{ch_key}] Loop error ({consecutive_errors}): {e}")
+            if consecutive_errors >= 10:
+                logger.error(f"[{ch_key}] Too many errors, stopping session")
+                await stop_channel_session(app, ch_key, send_close_sticker=True)
+                return
 
         await asyncio.sleep(2)
 
 
 # ==============================================================================
-# BACKGROUND SCHEDULER (IST TIME)
+# SCHEDULER
 # ==============================================================================
 async def scheduler_watcher(app: Application):
     while True:
@@ -521,11 +619,19 @@ async def scheduler_watcher(app: Application):
             hhmm = now_ist.strftime("%H:%M")
             day_slot = f"{now_ist.strftime('%Y-%m-%d')}_{hhmm}"
 
+            # FIX: prune old slots daily
+            today_prefix = now_ist.strftime("%Y-%m-%d")
             for ch_key, cfg in list(channels_db.items()):
                 ensure_runtime(ch_key)
                 rt = runtime_state[ch_key]
-                schedules = cfg.get("schedules", [])
 
+                # prune triggered_slots for past days
+                if len(rt["triggered_slots"]) > 100:
+                    rt["triggered_slots"] = {
+                        s for s in rt["triggered_slots"] if s.startswith(today_prefix)
+                    }
+
+                schedules = cfg.get("schedules", [])
                 if (
                     not cfg.get("running")
                     and hhmm in schedules
@@ -539,7 +645,7 @@ async def scheduler_watcher(app: Application):
 
 
 # ==============================================================================
-# BUTTON-BASED UI MENUS
+# UI BUILDERS (unchanged from your version — kept identical)
 # ==============================================================================
 def build_dashboard_text() -> str:
     now_str = datetime.now(IST).strftime("%I:%M %p IST")
@@ -568,7 +674,6 @@ def build_dashboard_kb() -> InlineKeyboardMarkup:
                 callback_data=f"ch_open|{ch_key}",
             )
         ])
-
     rows.append([InlineKeyboardButton("➕ Add New Channel", callback_data="ch_add")])
     rows.append([
         InlineKeyboardButton("▶️ Start All", callback_data="all_start"),
@@ -608,13 +713,11 @@ def build_channel_panel_text(ch_key: str) -> str:
 def build_channel_panel_kb(ch_key: str) -> InlineKeyboardMarkup:
     cfg = channels_db[ch_key]
     running = cfg.get("running", False)
-
     toggle_btn = (
         InlineKeyboardButton("⏹ Stop Session", callback_data=f"ch_stop|{ch_key}")
         if running
         else InlineKeyboardButton("▶️ Start Now", callback_data=f"ch_start|{ch_key}")
     )
-
     return InlineKeyboardMarkup([
         [toggle_btn],
         [
@@ -670,12 +773,8 @@ def build_manage_times_kb(ch_key: str) -> InlineKeyboardMarkup:
 
 def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
     options = [
-        ("♾ Unlimited", 0),
-        ("5 Rounds", 5),
-        ("10 Rounds", 10),
-        ("15 Rounds", 15),
-        ("20 Rounds", 20),
-        ("30 Rounds", 30),
+        ("♾ Unlimited", 0), ("5 Rounds", 5), ("10 Rounds", 10),
+        ("15 Rounds", 15), ("20 Rounds", 20), ("30 Rounds", 30),
     ]
     rows = []
     row = []
@@ -689,7 +788,7 @@ def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
 
 
 # ==============================================================================
-# HANDLERS
+# HANDLERS (same as before, with ch_start/ch_stop now safe)
 # ==============================================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -697,9 +796,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     admin_ui_state["awaiting_channel"] = False
     await update.message.reply_text(
-        build_dashboard_text(),
-        parse_mode="HTML",
-        reply_markup=build_dashboard_kb(),
+        build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb(),
     )
 
 
@@ -712,83 +809,86 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = query.data.split("|")
     action = parts[0]
 
-    if action == "dash_home":
-        admin_ui_state["awaiting_channel"] = False
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
-    elif action == "ch_add":
-        admin_ui_state["awaiting_channel"] = True
-        await query.edit_message_text(
-            "➕ <b>ADD NEW CHANNEL</b>\n\nBot ko channel mein <b>Admin</b> banayein, phir channel link (<code>https://t.me/yourchannel</code>) ya <code>@username</code> bhejein:",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dash_home")]]),
-        )
-    elif action == "ch_open":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
-    elif action == "ch_start":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            asyncio.create_task(start_channel_session(context.application, ch_key))
-            await asyncio.sleep(0.3)
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
-    elif action == "ch_stop":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-            await asyncio.sleep(0.3)
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
-    elif action == "ch_del":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            await stop_channel_session(context.application, ch_key, send_close_sticker=False)
-            del channels_db[ch_key]
-            runtime_state.pop(ch_key, None)
-            save_channels()
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
-    elif action == "tm_pick_hr":
-        ch_key = parts[1]
-        await query.edit_message_text("⏰ <b>STEP 1: SELECT HOUR (IST)</b>", parse_mode="HTML", reply_markup=build_hour_picker_kb(ch_key))
-    elif action == "tm_hr":
-        ch_key, hh = parts[1], parts[2]
-        await query.edit_message_text(f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", parse_mode="HTML", reply_markup=build_minute_picker_kb(ch_key, hh))
-    elif action == "tm_save":
-        ch_key, hhmm = parts[1], parts[2]
-        if ch_key in channels_db:
-            scheds = channels_db[ch_key].setdefault("schedules", [])
-            if hhmm not in scheds:
-                scheds.append(hhmm)
-                scheds.sort()
+    try:
+        if action == "dash_home":
+            admin_ui_state["awaiting_channel"] = False
+            await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        elif action == "ch_add":
+            admin_ui_state["awaiting_channel"] = True
+            await query.edit_message_text(
+                "➕ <b>ADD NEW CHANNEL</b>\n\nBot ko channel mein <b>Admin</b> banayein, phir channel link (<code>https://t.me/yourchannel</code>) ya <code>@username</code> bhejein:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dash_home")]]),
+            )
+        elif action == "ch_open":
+            ch_key = parts[1]
+            if ch_key in channels_db:
+                await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        elif action == "ch_start":
+            ch_key = parts[1]
+            if ch_key in channels_db:
+                asyncio.create_task(start_channel_session(context.application, ch_key))
+                await asyncio.sleep(0.3)
+                await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        elif action == "ch_stop":
+            ch_key = parts[1]
+            if ch_key in channels_db:
+                asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
+                await asyncio.sleep(0.3)
+                await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        elif action == "ch_del":
+            ch_key = parts[1]
+            if ch_key in channels_db:
+                await stop_channel_session(context.application, ch_key, send_close_sticker=False)
+                del channels_db[ch_key]
+                runtime_state.pop(ch_key, None)
                 save_channels()
-            await query.edit_message_text(f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
-    elif action == "tm_manage":
-        ch_key = parts[1]
-        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
-    elif action == "tm_del":
-        ch_key, hhmm = parts[1], parts[2]
-        if ch_key in channels_db and hhmm in channels_db[ch_key].get("schedules", []):
-            channels_db[ch_key]["schedules"].remove(hhmm)
-            save_channels()
-        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
-    elif action == "lim_menu":
-        ch_key = parts[1]
-        await query.edit_message_text("🎯 <b>SELECT ROUND LIMIT</b>", parse_mode="HTML", reply_markup=build_limit_kb(ch_key))
-    elif action == "lim_set":
-        ch_key, val = parts[1], int(parts[2])
-        if ch_key in channels_db:
-            channels_db[ch_key]["auto_stop_count"] = val
-            save_channels()
-        await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
-    elif action == "all_start":
-        for ch_key in list(channels_db.keys()):
-            asyncio.create_task(start_channel_session(context.application, ch_key))
-        await asyncio.sleep(0.3)
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
-    elif action == "all_stop":
-        for ch_key in list(channels_db.keys()):
-            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-        await asyncio.sleep(0.3)
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+            await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        elif action == "tm_pick_hr":
+            ch_key = parts[1]
+            await query.edit_message_text("⏰ <b>STEP 1: SELECT HOUR (IST)</b>", parse_mode="HTML", reply_markup=build_hour_picker_kb(ch_key))
+        elif action == "tm_hr":
+            ch_key, hh = parts[1], parts[2]
+            await query.edit_message_text(f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", parse_mode="HTML", reply_markup=build_minute_picker_kb(ch_key, hh))
+        elif action == "tm_save":
+            ch_key, hhmm = parts[1], parts[2]
+            if ch_key in channels_db:
+                scheds = channels_db[ch_key].setdefault("schedules", [])
+                if hhmm not in scheds:
+                    scheds.append(hhmm)
+                    scheds.sort()
+                    save_channels()
+                await query.edit_message_text(f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        elif action == "tm_manage":
+            ch_key = parts[1]
+            await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
+        elif action == "tm_del":
+            ch_key, hhmm = parts[1], parts[2]
+            if ch_key in channels_db and hhmm in channels_db[ch_key].get("schedules", []):
+                channels_db[ch_key]["schedules"].remove(hhmm)
+                save_channels()
+            await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
+        elif action == "lim_menu":
+            ch_key = parts[1]
+            await query.edit_message_text("🎯 <b>SELECT ROUND LIMIT</b>", parse_mode="HTML", reply_markup=build_limit_kb(ch_key))
+        elif action == "lim_set":
+            ch_key, val = parts[1], int(parts[2])
+            if ch_key in channels_db:
+                channels_db[ch_key]["auto_stop_count"] = val
+                save_channels()
+            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        elif action == "all_start":
+            for ch_key in list(channels_db.keys()):
+                asyncio.create_task(start_channel_session(context.application, ch_key))
+            await asyncio.sleep(0.5)
+            await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        elif action == "all_stop":
+            for ch_key in list(channels_db.keys()):
+                asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
+            await asyncio.sleep(0.5)
+            await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+    except Exception as e:
+        logger.error(f"Callback error [{action}]: {e}")
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -840,15 +940,17 @@ async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==============================================================================
-# WEB SERVER FOR RENDER WEB SERVICE + TELEGRAM BOT RUNNER
+# WEB SERVER + RUNNER
 # ==============================================================================
 async def health_handler(request):
     return web.Response(text="OK - Bot is running")
 
 
 async def run_all():
-    global http_session
+    global http_session, _firebase_sync_event
     load_channels()
+
+    _firebase_sync_event = asyncio.Event()
 
     connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
     http_session = aiohttp.ClientSession(connector=connector)
@@ -871,6 +973,7 @@ async def run_all():
 
     poller_task = asyncio.create_task(shared_api_poller())
     scheduler_task = asyncio.create_task(scheduler_watcher(app))
+    firebase_task = asyncio.create_task(firebase_sync_worker())
 
     await app.initialize()
     await app.start()
@@ -883,8 +986,10 @@ async def run_all():
     finally:
         poller_task.cancel()
         scheduler_task.cancel()
+        firebase_task.cancel()
         for ch_key in list(channels_db.keys()):
             await stop_channel_session(app, ch_key, send_close_sticker=False)
+        save_runtime_state()
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
