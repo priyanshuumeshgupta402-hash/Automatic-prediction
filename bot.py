@@ -7,6 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -22,6 +23,7 @@ from telegram.ext import (
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9051976303:AAGktQ7EhO7r7Gqu_LQZS-9gfJTZXa6NR_g")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
+PORT = int(os.getenv("PORT", "10000"))
 
 API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
 FIREBASE_DB_URL = "https://babu-3a895-default-rtdb.firebaseio.com"
@@ -40,7 +42,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("IgnisHyperPrecisionBot")
+logger = logging.getLogger("IgnisWebBot")
 
 channels_db: dict[str, dict] = {}
 runtime_state: dict[str, dict] = {}
@@ -122,7 +124,7 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# HYPER-PRECISION ENSEMBLE PREDICTION ENGINE
+# PREDICTION ENGINE
 # ==============================================================================
 def analyze_prediction(history_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
     nums = []
@@ -479,7 +481,6 @@ async def scheduler_watcher(app: Application):
                     and day_slot not in rt["triggered_slots"]
                 ):
                     rt["triggered_slots"].add(day_slot)
-                    logger.info(f"Auto-starting scheduled session for {ch_key} at {hhmm} IST")
                     await start_channel_session(app, ch_key)
         except Exception as e:
             logger.error(f"Scheduler error: {e}")
@@ -487,20 +488,20 @@ async def scheduler_watcher(app: Application):
 
 
 # ==============================================================================
-# BUTTON-BASED UI MENUS (NO TIME TYPING)
+# BUTTON-BASED UI MENUS
 # ==============================================================================
 def build_dashboard_text() -> str:
     now_str = datetime.now(IST).strftime("%I:%M %p IST")
     active_count = sum(1 for c in channels_db.values() if c.get("running"))
     total_count = len(channels_db)
     return (
-        "🔥 <b>IGNIS HYPER-PRECISION CONTROL PANEL</b>\n"
+        "🔥 <b>IGNIS PREDICTION CONTROL PANEL</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🕒 <b>Server Time:</b> <code>{now_str}</code>\n"
+        f"🕒 <b>Time:</b> <code>{now_str}</code>\n"
         f"📢 <b>Total Channels:</b> <code>{total_count}</code>\n"
         f"🟢 <b>Live Sessions:</b> <code>{active_count}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Neeche se channel select karein ya naya channel add karein:"
+        "Channel select karein ya naya channel add karein:"
     )
 
 
@@ -522,7 +523,7 @@ def build_dashboard_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton("▶️ Start All", callback_data="all_start"),
         InlineKeyboardButton("⏹ Stop All", callback_data="all_stop"),
     ])
-    rows.append([InlineKeyboardButton("🔄 Refresh Dashboard", callback_data="dash_home")])
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="dash_home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -535,22 +536,20 @@ def build_channel_panel_text(ch_key: str) -> str:
     schedules = sorted(cfg.get("schedules", []))
     sched_text = ", ".join(f"<code>{t}</code>" for t in schedules) if schedules else "<i>None set</i>"
     limit = cfg.get("auto_stop_count", 0)
-    limit_text = "Unlimited (Manual Stop)" if limit == 0 else f"{limit} Rounds"
+    limit_text = "Unlimited" if limit == 0 else f"{limit} Rounds"
 
     total_resolved = rt["wins"] + rt["losses"]
     win_rate = f"{round((rt['wins'] / total_resolved) * 100)}%" if total_resolved > 0 else "--%"
 
     return (
-        f"📡 <b>CHANNEL CONTROL PANEL</b>\n"
+        f"📡 <b>CHANNEL PANEL</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🏷 <b>Channel:</b> {cfg.get('title')}\n"
-        f"🆔 <b>Target:</b> <code>{cfg.get('chat_id')}</code>\n"
         f"⚡ <b>Status:</b> <b>{status}</b>\n"
-        f"⏰ <b>Saved Schedules (IST):</b> {sched_text}\n"
-        f"🎯 <b>Session Limit:</b> <code>{limit_text}</code>\n"
+        f"⏰ <b>Schedules (IST):</b> {sched_text}\n"
+        f"🎯 <b>Limit:</b> <code>{limit_text}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b>Session Performance:</b>\n"
-        f"✅ Wins: <b>{rt['wins']}</b>  |  🎰 Jackpot: <b>{rt['jackpots']}</b>  |  ❌ Loss: <b>{rt['losses']}</b>\n"
+        f"✅ Wins: <b>{rt['wins']}</b> | 🎰 Jackpot: <b>{rt['jackpots']}</b> | ❌ Loss: <b>{rt['losses']}</b>\n"
         f"📈 Win Rate: <b>{win_rate}</b>"
     )
 
@@ -560,7 +559,7 @@ def build_channel_panel_kb(ch_key: str) -> InlineKeyboardMarkup:
     running = cfg.get("running", False)
 
     toggle_btn = (
-        InlineKeyboardButton("⏹ Stop Session (Close Sticker)", callback_data=f"ch_stop|{ch_key}")
+        InlineKeyboardButton("⏹ Stop Session", callback_data=f"ch_stop|{ch_key}")
         if running
         else InlineKeyboardButton("▶️ Start Now", callback_data=f"ch_start|{ch_key}")
     )
@@ -568,10 +567,10 @@ def build_channel_panel_kb(ch_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [toggle_btn],
         [
-            InlineKeyboardButton("⏰ Select Schedule Time", callback_data=f"tm_pick_hr|{ch_key}"),
+            InlineKeyboardButton("⏰ Select Time", callback_data=f"tm_pick_hr|{ch_key}"),
             InlineKeyboardButton("🗑 Manage Times", callback_data=f"tm_manage|{ch_key}"),
         ],
-        [InlineKeyboardButton("🎯 Set Round Limit", callback_data=f"lim_menu|{ch_key}")],
+        [InlineKeyboardButton("🎯 Round Limit", callback_data=f"lim_menu|{ch_key}")],
         [
             InlineKeyboardButton("🗑 Remove Channel", callback_data=f"ch_del|{ch_key}"),
             InlineKeyboardButton("⬅️ Back", callback_data="dash_home"),
@@ -591,7 +590,7 @@ def build_hour_picker_kb(ch_key: str) -> InlineKeyboardMarkup:
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"ch_open|{ch_key}")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -613,14 +612,14 @@ def build_manage_times_kb(ch_key: str) -> InlineKeyboardMarkup:
     rows = []
     for t in schedules:
         rows.append([InlineKeyboardButton(f"❌ Delete {t} IST", callback_data=f"tm_del|{ch_key}|{t}")])
-    rows.append([InlineKeyboardButton("➕ Add Another Time", callback_data=f"tm_pick_hr|{ch_key}")])
-    rows.append([InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"ch_open|{ch_key}")])
+    rows.append([InlineKeyboardButton("➕ Add Time", callback_data=f"tm_pick_hr|{ch_key}")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
     return InlineKeyboardMarkup(rows)
 
 
 def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
     options = [
-        ("♾ Unlimited (Manual Stop)", 0),
+        ("♾ Unlimited", 0),
         ("5 Rounds", 5),
         ("10 Rounds", 10),
         ("15 Rounds", 15),
@@ -634,7 +633,7 @@ def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
         if len(row) == 2:
             rows.append(row)
             row = []
-    rows.append([InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"ch_open|{ch_key}")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -664,59 +663,28 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "dash_home":
         admin_ui_state["awaiting_channel"] = False
-        await query.edit_message_text(
-            build_dashboard_text(),
-            parse_mode="HTML",
-            reply_markup=build_dashboard_kb(),
-        )
-
+        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
     elif action == "ch_add":
         admin_ui_state["awaiting_channel"] = True
         await query.edit_message_text(
-            "➕ <b>ADD NEW CHANNEL</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "1. Pehle is bot ko apne channel mein <b>Admin</b> banayein (Post Messages permission ke saath).\n"
-            "2. Ab channel ka <b>Link</b> (<code>https://t.me/yourchannel</code>) ya <b>@username</b> ya <b>Channel ID</b> (<code>-100...</code>) bhejein:",
+            "➕ <b>ADD NEW CHANNEL</b>\n\nBot ko channel mein <b>Admin</b> banayein, phir channel link (<code>https://t.me/yourchannel</code>) ya <code>@username</code> bhejein:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dash_home")]]),
         )
-
     elif action == "ch_open":
         ch_key = parts[1]
-        if ch_key not in channels_db:
-            await query.edit_message_text("⚠️ Channel not found.", reply_markup=build_dashboard_kb())
-            return
-        await query.edit_message_text(
-            build_channel_panel_text(ch_key),
-            parse_mode="HTML",
-            reply_markup=build_channel_panel_kb(ch_key),
-        )
-
+        if ch_key in channels_db:
+            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "ch_start":
         ch_key = parts[1]
         if ch_key in channels_db:
-            await query.edit_message_text(
-                f"🚀 <b>Starting session for {channels_db[ch_key]['title']}...</b>\n"
-                "Section Start & Level Chart stickers bheje ja rahe hain...",
-                parse_mode="HTML",
-            )
             await start_channel_session(context.application, ch_key)
-            await query.edit_message_text(
-                build_channel_panel_text(ch_key),
-                parse_mode="HTML",
-                reply_markup=build_channel_panel_kb(ch_key),
-            )
-
+            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "ch_stop":
         ch_key = parts[1]
         if ch_key in channels_db:
             await stop_channel_session(context.application, ch_key, send_close_sticker=True)
-            await query.edit_message_text(
-                build_channel_panel_text(ch_key),
-                parse_mode="HTML",
-                reply_markup=build_channel_panel_kb(ch_key),
-            )
-
+            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "ch_del":
         ch_key = parts[1]
         if ch_key in channels_db:
@@ -724,30 +692,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             del channels_db[ch_key]
             runtime_state.pop(ch_key, None)
             save_channels()
-        await query.edit_message_text(
-            build_dashboard_text(),
-            parse_mode="HTML",
-            reply_markup=build_dashboard_kb(),
-        )
-
+        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
     elif action == "tm_pick_hr":
         ch_key = parts[1]
-        await query.edit_message_text(
-            "⏰ <b>STEP 1: SELECT HOUR (IST)</b>\n"
-            "Neeche buttons se ghanta (Hour) select karein:",
-            parse_mode="HTML",
-            reply_markup=build_hour_picker_kb(ch_key),
-        )
-
+        await query.edit_message_text("⏰ <b>STEP 1: SELECT HOUR (IST)</b>", parse_mode="HTML", reply_markup=build_hour_picker_kb(ch_key))
     elif action == "tm_hr":
         ch_key, hh = parts[1], parts[2]
-        await query.edit_message_text(
-            f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>\n"
-            "Minute select karke save karein:",
-            parse_mode="HTML",
-            reply_markup=build_minute_picker_kb(ch_key, hh),
-        )
-
+        await query.edit_message_text(f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", parse_mode="HTML", reply_markup=build_minute_picker_kb(ch_key, hh))
     elif action == "tm_save":
         ch_key, hhmm = parts[1], parts[2]
         if ch_key in channels_db:
@@ -756,83 +707,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 scheds.append(hhmm)
                 scheds.sort()
                 save_channels()
-            await query.edit_message_text(
-                f"✅ <b>Schedule Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key),
-                parse_mode="HTML",
-                reply_markup=build_channel_panel_kb(ch_key),
-            )
-
+            await query.edit_message_text(f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "tm_manage":
         ch_key = parts[1]
-        await query.edit_message_text(
-            "🗓 <b>MANAGE SAVED SCHEDULES</b>\nKisi bhi time ko delete karne ke liye us par click karein:",
-            parse_mode="HTML",
-            reply_markup=build_manage_times_kb(ch_key),
-        )
-
+        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
     elif action == "tm_del":
         ch_key, hhmm = parts[1], parts[2]
         if ch_key in channels_db and hhmm in channels_db[ch_key].get("schedules", []):
             channels_db[ch_key]["schedules"].remove(hhmm)
             save_channels()
-        await query.edit_message_text(
-            "🗓 <b>MANAGE SAVED SCHEDULES</b>\nUpdated schedule list:",
-            parse_mode="HTML",
-            reply_markup=build_manage_times_kb(ch_key),
-        )
-
+        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
     elif action == "lim_menu":
         ch_key = parts[1]
-        await query.edit_message_text(
-            "🎯 <b>AUTO-STOP ROUND LIMIT</b>\n"
-            "Kitne predictions ke baad session automatically close ho?",
-            parse_mode="HTML",
-            reply_markup=build_limit_kb(ch_key),
-        )
-
+        await query.edit_message_text("🎯 <b>SELECT ROUND LIMIT</b>", parse_mode="HTML", reply_markup=build_limit_kb(ch_key))
     elif action == "lim_set":
         ch_key, val = parts[1], int(parts[2])
         if ch_key in channels_db:
             channels_db[ch_key]["auto_stop_count"] = val
             save_channels()
-        await query.edit_message_text(
-            build_channel_panel_text(ch_key),
-            parse_mode="HTML",
-            reply_markup=build_channel_panel_kb(ch_key),
-        )
-
+        await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
     elif action == "all_start":
         for ch_key in list(channels_db.keys()):
             await start_channel_session(context.application, ch_key)
-        await query.edit_message_text(
-            build_dashboard_text(),
-            parse_mode="HTML",
-            reply_markup=build_dashboard_kb(),
-        )
-
+        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
     elif action == "all_stop":
         for ch_key in list(channels_db.keys()):
             await stop_channel_session(context.application, ch_key, send_close_sticker=True)
-        await query.edit_message_text(
-            build_dashboard_text(),
-            parse_mode="HTML",
-            reply_markup=build_dashboard_kb(),
-        )
+        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    if not admin_ui_state["awaiting_channel"]:
+    if not is_admin(update) or not admin_ui_state["awaiting_channel"]:
         return
 
     raw = (update.message.text or "").strip()
     chat_target = normalize_channel(raw)
     if not chat_target:
-        await update.message.reply_text(
-            "❌ Invalid format. Public link (<code>https://t.me/channel</code>), <code>@username</code>, ya <code>-100...</code> ID bhejein.",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text("❌ Invalid link/username.")
         return
 
     try:
@@ -840,16 +751,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         me = await context.bot.get_me()
         member = await context.bot.get_chat_member(chat_obj.id, me.id)
         if member.status not in ("administrator", "creator"):
-            await update.message.reply_text(
-                "⚠️ Bot is channel mein <b>Admin</b> nahi hai! Pehle bot ko channel mein Admin banayein aur dobara link bhejein.",
-                parse_mode="HTML",
-            )
+            await update.message.reply_text("⚠️ Bot channel mein <b>Admin</b> nahi hai!", parse_mode="HTML")
             return
     except Exception as e:
-        await update.message.reply_text(
-            f"❌ Channel access error: <code>{e}</code>\nCheck karein ki bot channel mein added aur Admin hai.",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text(f"❌ Error: <code>{e}</code>", parse_mode="HTML")
         return
 
     ch_key = str(chat_obj.id)
@@ -865,7 +770,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_ui_state["awaiting_channel"] = False
 
     await update.message.reply_text(
-        f"✅ <b>Channel Saved Successfully!</b>\n\n" + build_channel_panel_text(ch_key),
+        "✅ <b>Channel Saved!</b>\n\n" + build_channel_panel_text(ch_key),
         parse_mode="HTML",
         reply_markup=build_channel_panel_kb(ch_key),
     )
@@ -879,23 +784,47 @@ async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def post_init(app: Application):
-    asyncio.create_task(scheduler_watcher(app))
+# ==============================================================================
+# WEB SERVER FOR RENDER WEB SERVICE + TELEGRAM BOT RUNNER
+# ==============================================================================
+async def health_handler(request):
+    return web.Response(text="OK - Bot is running")
 
 
-def main():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
+async def run_all():
     load_channels()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+
+    app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker_debug))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
-    logger.info("IGNIS Hyper-Precision Telegram Bot started...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None)
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health_handler)
+    web_app.router.add_get("/health", health_handler)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info(f"HTTP server listening on port {PORT}")
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    asyncio.create_task(scheduler_watcher(app))
+    logger.info("Telegram bot polling started")
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run_all())
