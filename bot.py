@@ -307,29 +307,51 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
     }
 
 
+def fallback_period_from_ist() -> str:
+    now_ist = datetime.now(IST)
+    date_part = now_ist.strftime("%Y%m%d")
+    mins = now_ist.hour * 60 + now_ist.minute + 1
+    return f"{date_part}01{mins:04d}"
+
+
 # ==============================================================================
 # SHARED FAST API POLLER + SENDER
 # ==============================================================================
 async def shared_api_poller():
     global latest_history_cache
+    logged_empty_once = False
     while True:
         try:
             if http_session and not http_session.closed:
                 ts = int(datetime.now().timestamp() * 1000)
+                headers = {
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json, text/plain, */*",
+                }
                 async with http_session.get(
                     f"{API_URL}?t={ts}",
-                    timeout=aiohttp.ClientTimeout(total=4),
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=6),
                 ) as resp:
                     if resp.status == 200:
-                        data = await resp.json()
+                        data = await resp.json(content_type=None)
                         lst = (data or {}).get("data", {}).get("list")
                         if isinstance(lst, list) and len(lst) > 0:
                             async with cache_lock:
                                 latest_history_cache = lst
+                            logged_empty_once = False
+                        elif not logged_empty_once:
+                            logger.warning(f"API returned 200 but empty list: {str(data)[:180]}")
+                            logged_empty_once = True
+                    elif not logged_empty_once:
+                        logger.warning(f"API non-200 status: {resp.status}")
+                        logged_empty_once = True
         except asyncio.CancelledError:
             break
-        except Exception:
-            pass
+        except Exception as e:
+            if not logged_empty_once:
+                logger.warning(f"API poll error: {e}")
+                logged_empty_once = True
         await asyncio.sleep(1.5)
 
 
@@ -419,11 +441,13 @@ async def channel_prediction_loop(app: Application, ch_key: str):
     cfg = channels_db[ch_key]
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
+    waited_cycles = 0
 
     while cfg.get("running"):
         try:
             lst = await get_cached_history()
             if lst:
+                waited_cycles = 0
                 latest_issue = str(lst[0]["issueNumber"])
                 next_period = str(int(latest_issue) + 1)
 
@@ -474,6 +498,16 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                         rt["posted_periods"].add(next_period)
                         if len(rt["posted_periods"]) > 300:
                             rt["posted_periods"] = set(list(rt["posted_periods"])[-150:])
+                        rt["total_sent"] += 1
+                        await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
+            else:
+                waited_cycles += 1
+                if waited_cycles == 6 and not rt["active_pred"]:
+                    fb_period = fallback_period_from_ist()
+                    if fb_period not in rt["posted_periods"]:
+                        pred = analyze_prediction([], fb_period, rt["consec_losses"], rt["streak"])
+                        rt["active_pred"] = pred
+                        rt["posted_periods"].add(fb_period)
                         rt["total_sent"] += 1
                         await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
 
