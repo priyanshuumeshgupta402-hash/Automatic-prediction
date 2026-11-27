@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -137,7 +138,7 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# IGNIS ULTRA-PRECISION ENGINE V2 (PORTED FROM HTML)
+# IGNIS ULTRA-PRECISION ENGINE V2
 # ==============================================================================
 def compute_optimized_numbers(history: list[int], bet_type: str, period: str, jackpot_mode: bool = False) -> dict:
     primary_pool = [5, 6, 7, 8, 9] if bet_type == "BIG" else [0, 1, 2, 3, 4]
@@ -442,14 +443,19 @@ async def get_cached_history() -> list:
     return fresh
 
 
-async def send_sticker(bot, chat_id, key: str):
+async def send_sticker(bot, chat_id, key: str, fallback_text: str | None = None):
     fid = STICKERS.get(key)
-    if not fid:
-        return
-    try:
-        await bot.send_sticker(chat_id=chat_id, sticker=fid)
-    except Exception as e:
-        logger.error(f"Sticker error ({key}) -> {chat_id}: {e}")
+    if fid:
+        try:
+            await bot.send_sticker(chat_id=chat_id, sticker=fid)
+            return
+        except Exception as e:
+            logger.error(f"Sticker error ({key}) -> {chat_id}: {e}")
+    if fallback_text:
+        try:
+            await bot.send_message(chat_id=chat_id, text=fallback_text, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Fallback text error ({key}) -> {chat_id}: {e}")
 
 
 async def post_prediction(bot, chat_id, pred: dict, step: int):
@@ -490,9 +496,9 @@ async def start_channel_session(app: Application, ch_key: str):
 
     chat_id = cfg["chat_id"]
 
-    await send_sticker(app.bot, chat_id, "section_start")
+    await send_sticker(app.bot, chat_id, "section_start", "🚀 <b>SESSION STARTED</b>")
     await asyncio.sleep(0.8)
-    await send_sticker(app.bot, chat_id, "level_chart")
+    await send_sticker(app.bot, chat_id, "level_chart", "📊 <b>LEVEL CHART ACTIVE</b>")
     await asyncio.sleep(0.8)
 
     if rt["task"] is None or rt["task"].done():
@@ -516,7 +522,7 @@ async def stop_channel_session(app: Application, ch_key: str, send_close_sticker
 
     if was_running and send_close_sticker:
         chat_id = cfg["chat_id"]
-        await send_sticker(app.bot, chat_id, "section_close")
+        await send_sticker(app.bot, chat_id, "section_close", "🛑 <b>SESSION CLOSED</b>")
 
 
 async def channel_prediction_loop(app: Application, ch_key: str):
@@ -550,12 +556,12 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "jackpot")
+                                await send_sticker(app.bot, chat_id, "jackpot", "🎰 <b>JACKPOT WIN!</b>")
                             elif hit_side:
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "win")
+                                await send_sticker(app.bot, chat_id, "win", "✅ <b>WIN!</b>")
                             else:
                                 rt["losses"] += 1
                                 rt["streak"] = 0
@@ -930,6 +936,32 @@ async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def resilient_polling_loop(app: Application):
+    while True:
+        try:
+            await app.bot.delete_webhook(drop_pending_updates=True)
+            await app.updater.start_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=True,
+                error_callback=lambda exc: logger.warning(f"Polling notice: {exc}"),
+            )
+            while app.updater.running:
+                await asyncio.sleep(2)
+        except Conflict:
+            logger.warning("Telegram Conflict detected; retrying polling in 3s...")
+            try:
+                if app.updater.running:
+                    await app.updater.stop()
+            except Exception:
+                pass
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Polling loop error: {e}")
+            await asyncio.sleep(3)
+
+
 # ==============================================================================
 # WEB SERVER FOR RENDER WEB SERVICE + TELEGRAM BOT RUNNER
 # ==============================================================================
@@ -965,19 +997,20 @@ async def run_all():
 
     await app.initialize()
     await app.start()
-    await app.bot.delete_webhook(drop_pending_updates=True)
-    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-    logger.info("Telegram bot polling started")
+    polling_task = asyncio.create_task(resilient_polling_loop(app))
+    logger.info("Telegram bot started")
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
+        polling_task.cancel()
         poller_task.cancel()
         scheduler_task.cancel()
         for ch_key in list(channels_db.keys()):
             await stop_channel_session(app, ch_key, send_close_sticker=False)
-        await app.updater.stop()
+        if app.updater.running:
+            await app.updater.stop()
         await app.stop()
         await app.shutdown()
         await runner.cleanup()
