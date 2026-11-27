@@ -21,7 +21,7 @@ from telegram.ext import (
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9051976303:AAGktQ7EhO7r7Gqu_LQZS-9gfJTZXa6NR_g")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8840158058:AAG-A0ZTJVT6_synmAlumWFvIkMVkBfx_Kw")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
@@ -137,7 +137,7 @@ def normalize_channel(raw: str):
 
 
 # ==============================================================================
-# PREDICTION ENGINE
+# PREDICTION ENGINE (REAL HISTORY BASED)
 # ==============================================================================
 def analyze_prediction(history_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
     nums = []
@@ -250,11 +250,6 @@ def analyze_prediction(history_list: list, next_period: str, consec_losses: int,
     primary_pool = [5, 6, 7, 8, 9] if side == "BIG" else [0, 1, 2, 3, 4]
     secondary_pool = [0, 1, 2, 3, 4] if side == "BIG" else [5, 6, 7, 8, 9]
     tail = int(next_period[-1]) if next_period and next_period[-1].isdigit() else 5
-
-    if not nums:
-        n1 = primary_pool[tail % 5]
-        n2 = secondary_pool[(tail + 2) % 5]
-        return {"period": next_period, "side": side, "n1": n1, "n2": n2, "confidence": confidence}
 
     freq12 = Counter(nums[:12])
     freq35 = Counter(nums[:35])
@@ -558,7 +553,6 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                         rt["total_sent"] += 1
                         await post_prediction(app.bot, chat_id, pred, rt["consec_losses"] + 1)
                 elif empty_ticks >= 40 and rt["active_pred"] is not None:
-                    # Next minute period rollover when external API is unreachable
                     rolled = current_ist_period()
                     if rolled != rt["active_pred"]["period"] and rolled not in rt["posted_periods"]:
                         rt["active_pred"] = None
@@ -935,6 +929,7 @@ async def run_all():
 
     await app.initialize()
     await app.start()
+    await app.bot.delete_webhook(drop_pending_updates=True)
     await app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
     logger.info("Telegram bot polling started")
 
