@@ -39,11 +39,13 @@ if not BOT_TOKEN:
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
-API_URL = "automatic-prediction1.nanna77216.workers.dev"
+API_URL = os.getenv(
+    "API_URL",
+    "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json",
+).strip()
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
 
-FIREBASE_DB_URL = os.getenv("FIREBASE_DB_URL", "https://babu-3a895-default-rtdb.firebaseio.com").strip()
 DATA_FILE = "channels_data.json"
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -78,7 +80,6 @@ latest_history_cache: list = []
 last_history_updated_at: float = 0.0
 fetch_inflight: asyncio.Lock = asyncio.Lock()
 last_api_error = "API has not been checked yet"
-firebase_sync_task: asyncio.Task | None = None
 
 
 def load_channels():
@@ -96,34 +97,11 @@ def load_channels():
 
 
 def save_channels():
-    global firebase_sync_task
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(channels_db, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Failed to save {DATA_FILE}: {e}")
-    try:
-        loop = asyncio.get_running_loop()
-        if firebase_sync_task is None or firebase_sync_task.done():
-            firebase_sync_task = loop.create_task(sync_to_firebase())
-    except RuntimeError:
-        pass
-
-
-async def sync_to_firebase():
-    if not FIREBASE_DB_URL or http_session is None or http_session.closed:
-        return
-    try:
-        url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
-        async with http_session.put(
-            url,
-            json=channels_db,
-            timeout=aiohttp.ClientTimeout(total=3, connect=2),
-        ) as resp:
-            if resp.status != 200:
-                logger.warning(f"Firebase sync status: {resp.status}")
-    except Exception:
-        pass
 
 
 def ensure_runtime(ch_key: str):
@@ -446,6 +424,7 @@ async def _do_fetch_history() -> list:
         return latest_history_cache
 
     ts = int(datetime.now().timestamp() * 1000)
+    sep = "&" if "?" in API_URL else "?"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
@@ -456,7 +435,7 @@ async def _do_fetch_history() -> list:
     }
     try:
         async with http_session.get(
-            f"{API_URL}?t={ts}",
+            f"{API_URL}{sep}t={ts}",
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=8, connect=4),
         ) as resp:
