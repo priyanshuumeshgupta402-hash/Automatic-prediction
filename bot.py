@@ -41,7 +41,7 @@ PORT = int(os.getenv("PORT", "10000"))
 
 API_URL = os.getenv(
     "API_URL",
-    "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json",
+    "automatic-prediction1.nanna77216.workers.dev",
 ).strip()
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
