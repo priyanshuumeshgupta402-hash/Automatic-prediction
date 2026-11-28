@@ -55,7 +55,7 @@ STICKERS = {
     "level_maintain": "CAACAgUAAxkBAAElBc1rCq1sSB23XpDD8bHbNzkIOZrVtgAC4hUAAvyUKVbTrU112slh-D0E",
     "win":            "CAACAgUAAxkBAAEk_NRrCWKq3k5TRbLJI9H6YkCLZa78ZwACKCIAAu60wVVcCHmfrif4pT0E",
     "jackpot":        "CAACAgUAAxkBAAEk_NprCWLVq8kDX_Q4RkkTJ5vqO2a_OwACKR0AApV9wVYU5JwSyUxJ0z0E",
-    "loss":           "CAACAgUAAxkBAAElBc1rCq1sSB23XpDD8bHbNzkIOZrVtgAC4hUAAvyUKVbTrU112slh-D0E",
+    "loss":           "CAACAgUAAxkBAAElBclrCqzTeGt0aU0_ekNsDCFi67zt5wACDSMAAgnu2FVZ5e88GDnklT0E",
 }
 
 logging.basicConfig(
@@ -538,19 +538,17 @@ async def send_sticker(bot, chat_id, key: str, fallback_text: str | None = None)
 
 
 async def send_session_intro_stickers(bot, chat_id):
-    """Send Section Start sticker first, immediately followed by Level Maintain sticker."""
+    """Send Section Start sticker first, followed once by Level Maintain sticker."""
     await send_sticker(bot, chat_id, "section_start", "🚀 <b>SESSION STARTED</b>")
     await asyncio.sleep(0.25)
     await send_sticker(bot, chat_id, "level_maintain", "📊 <b>LEVEL MAINTAIN</b>")
 
 
-async def post_prediction(bot, chat_id, pred: dict, step: int) -> bool:
+async def post_prediction(bot, chat_id, pred: dict) -> bool:
     short_p = pred["period"][-4:]
-    level_tag = f"  |  ⚡ LEVEL {step}" if step > 1 else ""
     text = (
-        f"‼️ <b>PERIOD NO - {short_p}</b>{level_tag}\n\n"
-        f"📈 <b>{pred['betType']}</b>  ➔  <b>{pred['n1']} , {pred['n2']}</b>\n"
-        f"🎯 <i>Accuracy Index: {pred.get('confidence', 90)}%</i>"
+        f"‼️ <b>PERIOD NO - {short_p}</b>\n\n"
+        f"📈 <b>{pred['betType']}</b>  ➔  <b>{pred['n1']} , {pred['n2']}</b>"
     )
     try:
         await asyncio.wait_for(
@@ -654,13 +652,12 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                                 rt["losses"] += 1
                                 rt["streak"] = 0
                                 rt["consec_losses"] += 1
-                                step_num = rt["consec_losses"] + 1
                                 asyncio.create_task(
                                     send_sticker(
                                         app.bot,
                                         chat_id,
                                         "loss",
-                                        f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
+                                        "⚠️ <b>LOSS</b>",
                                     )
                                 )
 
@@ -684,9 +681,7 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                             rt["consec_losses"],
                             rt["streak"],
                         )
-                        sent = await post_prediction(
-                            app.bot, chat_id, pred, rt["consec_losses"] + 1
-                        )
+                        sent = await post_prediction(app.bot, chat_id, pred)
                         if sent:
                             rt["active_pred"] = pred
                             rt["posted_periods"].add(next_period)
