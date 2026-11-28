@@ -3,12 +3,23 @@ import json
 import logging
 import math
 import os
+import socket
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -21,27 +32,30 @@ from telegram.ext import (
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-# Set BOT_TOKEN in your hosting environment. Never hard-code bot tokens.
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is missing. Set it in your host settings.")
+
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
 API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
-POLL_MS = 2.0
+POLL_INTERVAL = 2.0
 MAX_ROWS = 60
 
-FIREBASE_DB_URL = "https://babu-3a895-default-rtdb.firebaseio.com"
+FIREBASE_DB_URL = os.getenv("FIREBASE_DB_URL", "https://babu-3a895-default-rtdb.firebaseio.com").strip()
 DATA_FILE = "channels_data.json"
 IST = ZoneInfo("Asia/Kolkata")
 
+CHANNEL_PICK_REQUEST_ID = 1001
+
 STICKERS = {
-    "section_start": "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
-    "section_close": "CAACAgUAAxkBAAEk_MxrCWKV_ANua66UYJhAzBF2hHVbyQACTCUAAmU_qFfxvww3XdQgBD0E",
-    "level_chart":   "CAACAgUAAxkBAAEk_N5rCWMOvW0DoOHpnPQqn66C8CBK6AACbSAAAnzESVRmKUILCFBfNT0E",
-    "win":           "CAACAgUAAxkBAAEk_NRrCWKq3k5TRbLJI9H6YkCLZa78ZwACKCIAAu60wVVcCHmfrif4pT0E",
-    "jackpot":       "CAACAgUAAxkBAAEk_NprCWLVq8kDX_Q4RkkTJ5vqO2a_OwACKR0AApV9wVYU5JwSyUxJ0z0E",
+    "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
+    "section_close":  "CAACAgUAAxkBAAEk_MxrCWKV_ANua66UYJhAzBF2hHVbyQACTCUAAmU_qFfxvww3XdQgBD0E",
+    "level_maintain": "CAACAgUAAxkBAAElBc1rCq1sSB23XpDD8bHbNzkIOZrVtgAC4hUAAvyUKVbTrU112slh-D0E",
+    "win":            "CAACAgUAAxkBAAEk_NRrCWKq3k5TRbLJI9H6YkCLZa78ZwACKCIAAu60wVVcCHmfrif4pT0E",
+    "jackpot":        "CAACAgUAAxkBAAEk_NprCWLVq8kDX_Q4RkkTJ5vqO2a_OwACKR0AApV9wVYU5JwSyUxJ0z0E",
+    "loss":           "CAACAgUAAxkBAAElBc1rCq1sSB23XpDD8bHbNzkIOZrVtgAC4hUAAvyUKVbTrU112slh-D0E",
 }
 
 logging.basicConfig(
@@ -49,6 +63,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
 logger = logging.getLogger("IgnisBot")
 
 channels_db: dict[str, dict] = {}
@@ -59,8 +75,10 @@ admin_ui_state = {
 
 http_session: aiohttp.ClientSession | None = None
 latest_history_cache: list = []
-cache_lock = asyncio.Lock()
+last_history_updated_at: float = 0.0
+fetch_inflight: asyncio.Lock = asyncio.Lock()
 last_api_error = "API has not been checked yet"
+firebase_sync_task: asyncio.Task | None = None
 
 
 def load_channels():
@@ -78,26 +96,29 @@ def load_channels():
 
 
 def save_channels():
+    global firebase_sync_task
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(channels_db, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Failed to save {DATA_FILE}: {e}")
     try:
-        asyncio.create_task(sync_to_firebase())
+        loop = asyncio.get_running_loop()
+        if firebase_sync_task is None or firebase_sync_task.done():
+            firebase_sync_task = loop.create_task(sync_to_firebase())
     except RuntimeError:
         pass
 
 
 async def sync_to_firebase():
-    if http_session is None or http_session.closed:
+    if not FIREBASE_DB_URL or http_session is None or http_session.closed:
         return
     try:
         url = f"{FIREBASE_DB_URL}/telegram_predictor/channels.json"
         async with http_session.put(
             url,
             json=channels_db,
-            timeout=aiohttp.ClientTimeout(total=4),
+            timeout=aiohttp.ClientTimeout(total=3, connect=2),
         ) as resp:
             if resp.status != 200:
                 logger.warning(f"Firebase sync status: {resp.status}")
@@ -127,18 +148,46 @@ def is_admin(update: Update) -> bool:
     return bool(user and user.id == ADMIN_ID)
 
 
-def normalize_channel(raw: str):
-    raw = raw.strip()
-    if "t.me/" in raw:
-        part = raw.split("t.me/", 1)[1].split("?")[0].strip("/")
-        if part.startswith("+") or part.startswith("joinchat/"):
-            return None
-        return "@" + part.lstrip("@")
-    if raw.startswith("-100") and raw.lstrip("-").isdigit():
-        return int(raw)
-    if raw.startswith("@"):
-        return raw
-    return "@" + raw
+def build_channel_picker_kb() -> ReplyKeyboardMarkup:
+    btn = KeyboardButton(
+        text="📢 Choose Telegram Channel",
+        request_chat=KeyboardButtonRequestChat(
+            request_id=CHANNEL_PICK_REQUEST_ID,
+            chat_is_channel=True,
+            request_title=True,
+            request_username=True,
+        ),
+    )
+    return ReplyKeyboardMarkup(
+        [[btn], [KeyboardButton("❌ Cancel Selection")]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
+async def safe_edit_message(query, text: str, reply_markup=None):
+    try:
+        await query.edit_message_text(
+            text=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        raise
+    except (TimedOut, NetworkError):
+        pass
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    err = context.error
+    if isinstance(err, BadRequest) and "message is not modified" in str(err).lower():
+        return
+    if isinstance(err, (TimedOut, NetworkError)):
+        logger.warning("Transient Telegram network issue: %s", err)
+        return
+    logger.error("Unhandled Telegram error: %s", err)
 
 
 # ==============================================================================
@@ -388,14 +437,13 @@ def get_number_int(item: dict):
 
 
 # ==============================================================================
-# API POLLER + SENDER (NO-STORE)
+# SINGLE-FLIGHT API POLLER + SENDER
 # ==============================================================================
-async def fetch_history_once() -> list:
-    """Fetch and validate draw history; retain diagnostics instead of failing silently."""
-    global last_api_error
+async def _do_fetch_history() -> list:
+    global last_api_error, latest_history_cache, last_history_updated_at
     if http_session is None or http_session.closed:
         last_api_error = "HTTP session is not initialized"
-        return []
+        return latest_history_cache
 
     ts = int(datetime.now().timestamp() * 1000)
     headers = {
@@ -410,13 +458,11 @@ async def fetch_history_once() -> list:
         async with http_session.get(
             f"{API_URL}?t={ts}",
             headers=headers,
-            timeout=aiohttp.ClientTimeout(total=10),
+            timeout=aiohttp.ClientTimeout(total=8, connect=4),
         ) as resp:
             if resp.status != 200:
-                body = (await resp.text())[:250]
-                last_api_error = f"HTTP {resp.status}: {body}"
-                logger.warning("History API returned %s: %s", resp.status, body)
-                return []
+                last_api_error = f"HTTP {resp.status}"
+                return latest_history_cache
 
             data = await resp.json(content_type=None)
             lst = extract_history_list(data)
@@ -425,67 +471,77 @@ async def fetch_history_once() -> list:
                 if isinstance(item, dict) and get_issue_str(item) and get_number_int(item) is not None
             ]
             if not valid:
-                last_api_error = f"API response has no valid draw rows (top-level type: {type(data).__name__})"
-                logger.warning(last_api_error)
-                return []
+                last_api_error = "Empty draw rows"
+                return latest_history_cache
 
-            last_api_error = f"OK — {len(valid)} valid rows; latest issue {get_issue_str(valid[0])}"
+            latest_history_cache = valid
+            last_history_updated_at = time.monotonic()
+            last_api_error = f"OK — {len(valid)} rows; issue {get_issue_str(valid[0])}"
             return valid
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        last_api_error = f"{type(e).__name__}: {e}"
-        logger.exception("History API fetch failed")
-        return []
+        last_api_error = f"{type(e).__name__}"
+        return latest_history_cache
+
+
+async def get_history_singleflight(max_age: float = 1.5) -> list:
+    now = time.monotonic()
+    if latest_history_cache and (now - last_history_updated_at) <= max_age:
+        return latest_history_cache
+    if fetch_inflight.locked():
+        return latest_history_cache
+    async with fetch_inflight:
+        now_after = time.monotonic()
+        if latest_history_cache and (now_after - last_history_updated_at) <= max_age:
+            return latest_history_cache
+        return await _do_fetch_history()
 
 
 async def shared_api_poller():
-    global latest_history_cache
+    backoff = POLL_INTERVAL
     while True:
         try:
-            lst = await fetch_history_once()
-            if lst:
-                async with cache_lock:
-                    latest_history_cache = lst
+            prev_updated = last_history_updated_at
+            await get_history_singleflight(max_age=0.0)
+            if last_history_updated_at > prev_updated:
+                backoff = POLL_INTERVAL
+            else:
+                backoff = min(6.0, backoff * 1.4)
         except asyncio.CancelledError:
             break
-        except Exception as e:
-            logger.error(f"Poller error: {e}")
-        await asyncio.sleep(POLL_MS)
+        except Exception:
+            backoff = min(6.0, backoff * 1.4)
+        await asyncio.sleep(backoff)
 
 
-async def get_cached_history() -> list:
-    global latest_history_cache
-    async with cache_lock:
-        lst = list(latest_history_cache)
-    if lst:
-        return lst
-    fresh = await fetch_history_once()
-    if fresh:
-        async with cache_lock:
-            latest_history_cache = fresh
-    return fresh
-
-
-async def send_sticker(bot, chat_id, key: str, fallback_text: str | None = None):
-    """Send a sticker without allowing a slow Telegram request to block the prediction loop."""
+async def send_sticker(bot, chat_id, key: str, fallback_text: str | None = None) -> bool:
     fid = STICKERS.get(key)
     if fid:
         try:
             await asyncio.wait_for(
-                bot.send_sticker(chat_id=chat_id, sticker=fid), timeout=8
+                bot.send_sticker(chat_id=chat_id, sticker=fid), timeout=6
             )
-            return
+            return True
         except Exception as e:
-            logger.warning("Sticker error (%s) -> %s: %s", key, chat_id, e)
+            logger.warning("Sticker skipped (%s) -> %s: %s", key, chat_id, e)
     if fallback_text:
         try:
             await asyncio.wait_for(
                 bot.send_message(chat_id=chat_id, text=fallback_text, parse_mode="HTML"),
-                timeout=8,
+                timeout=6,
             )
+            return True
         except Exception as e:
-            logger.exception("Fallback text error (%s) -> %s: %s", key, chat_id, e)
+            logger.warning("Fallback text error (%s) -> %s: %s", key, chat_id, e)
+    return False
+
+
+async def send_session_intro_stickers(bot, chat_id):
+    """Send Section Start sticker first, immediately followed by Level Maintain sticker."""
+    await send_sticker(bot, chat_id, "section_start", "🚀 <b>SESSION STARTED</b>")
+    await asyncio.sleep(0.25)
+    await send_sticker(bot, chat_id, "level_maintain", "📊 <b>LEVEL MAINTAIN</b>")
 
 
 async def post_prediction(bot, chat_id, pred: dict, step: int) -> bool:
@@ -497,10 +553,13 @@ async def post_prediction(bot, chat_id, pred: dict, step: int) -> bool:
         f"🎯 <i>Accuracy Index: {pred.get('confidence', 90)}%</i>"
     )
     try:
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+        await asyncio.wait_for(
+            bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML"),
+            timeout=8,
+        )
         return True
-    except Exception:
-        logger.exception("Prediction send failed for chat %s", chat_id)
+    except Exception as e:
+        logger.warning("Prediction send failed for chat %s: %s", chat_id, e)
         return False
 
 
@@ -514,9 +573,6 @@ async def start_channel_session(app: Application, ch_key: str):
     ensure_runtime(ch_key)
     rt = runtime_state[ch_key]
 
-    if cfg.get("running"):
-        return
-
     cfg["running"] = True
     rt["active_pred"] = None
     rt["wins"] = 0
@@ -528,15 +584,11 @@ async def start_channel_session(app: Application, ch_key: str):
 
     chat_id = cfg["chat_id"]
 
-    # Start predictions FIRST. Decorative stickers must never prevent the engine
-    # from starting if Telegram sticker delivery is slow or unavailable.
+    asyncio.create_task(send_session_intro_stickers(app.bot, chat_id))
+
     if rt["task"] is None or rt["task"].done():
         rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
         logger.info("[%s] Prediction loop started for chat %s", ch_key, chat_id)
-
-    await send_sticker(app.bot, chat_id, "section_start", "🚀 <b>SESSION STARTED</b>")
-    await asyncio.sleep(0.8)
-    await send_sticker(app.bot, chat_id, "level_chart", "📊 <b>LEVEL CHART ACTIVE</b>")
 
 
 async def stop_channel_session(app: Application, ch_key: str, send_close_sticker: bool = True):
@@ -556,7 +608,7 @@ async def stop_channel_session(app: Application, ch_key: str, send_close_sticker
 
     if was_running and send_close_sticker:
         chat_id = cfg["chat_id"]
-        await send_sticker(app.bot, chat_id, "section_close", "🛑 <b>SESSION CLOSED</b>")
+        asyncio.create_task(send_sticker(app.bot, chat_id, "section_close", "🛑 <b>SESSION CLOSED</b>"))
 
 
 async def channel_prediction_loop(app: Application, ch_key: str):
@@ -564,9 +616,11 @@ async def channel_prediction_loop(app: Application, ch_key: str):
     rt = runtime_state[ch_key]
     chat_id = cfg["chat_id"]
 
+    await asyncio.sleep(0.8)
+
     while cfg.get("running"):
         try:
-            lst = await get_cached_history()
+            lst = await get_history_singleflight(max_age=1.5)
             if lst:
                 latest_issue = get_issue_str(lst[0])
                 if latest_issue.isdigit():
@@ -590,25 +644,28 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "jackpot", "🎰 <b>JACKPOT WIN!</b>")
+                                asyncio.create_task(send_sticker(app.bot, chat_id, "jackpot", "🎰 <b>JACKPOT WIN!</b>"))
                             elif hit_side:
                                 rt["wins"] += 1
                                 rt["streak"] += 1
                                 rt["consec_losses"] = 0
-                                await send_sticker(app.bot, chat_id, "win", "✅ <b>WIN!</b>")
+                                asyncio.create_task(send_sticker(app.bot, chat_id, "win", "✅ <b>WIN!</b>"))
                             else:
                                 rt["losses"] += 1
                                 rt["streak"] = 0
                                 rt["consec_losses"] += 1
                                 step_num = rt["consec_losses"] + 1
-                                await app.bot.send_message(
-                                    chat_id=chat_id,
-                                    text=f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
-                                    parse_mode="HTML",
+                                asyncio.create_task(
+                                    send_sticker(
+                                        app.bot,
+                                        chat_id,
+                                        "loss",
+                                        f"⚠️ <b>LOSS — NEXT LEVEL {step_num} MAINTAIN KAREIN</b>",
+                                    )
                                 )
 
                             rt["active_pred"] = None
-                            await asyncio.sleep(1.0)
+                            await asyncio.sleep(0.3)
 
                             limit = cfg.get("auto_stop_count", 0)
                             if limit > 0 and rt["total_sent"] >= limit:
@@ -636,18 +693,13 @@ async def channel_prediction_loop(app: Application, ch_key: str):
                             if len(rt["posted_periods"]) > 400:
                                 rt["posted_periods"] = set(list(rt["posted_periods"])[-200:])
                             rt["total_sent"] += 1
-                        else:
-                            logger.warning(
-                                "[%s] Prediction for period %s was not sent; will retry",
-                                ch_key, next_period
-                            )
 
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.error(f"[{ch_key}] Loop error: {e}")
+            logger.warning(f"[{ch_key}] Loop error: {e}")
 
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(1.2)
 
 
 # ==============================================================================
@@ -672,9 +724,9 @@ async def scheduler_watcher(app: Application):
                 ):
                     rt["triggered_slots"].add(day_slot)
                     asyncio.create_task(start_channel_session(app, ch_key))
-        except Exception as e:
-            logger.error(f"Scheduler error: {e}")
-        await asyncio.sleep(3)
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
 
 
 # ==============================================================================
@@ -691,7 +743,7 @@ def build_dashboard_text() -> str:
         f"📢 <b>Total Channels:</b> <code>{total_count}</code>\n"
         f"🟢 <b>Live Sessions:</b> <code>{active_count}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Channel select karein ya naya channel add karein:"
+        "Channel select karein ya naya channel choose karke add karein:"
     )
 
 
@@ -708,7 +760,7 @@ def build_dashboard_kb() -> InlineKeyboardMarkup:
             )
         ])
 
-    rows.append([InlineKeyboardButton("➕ Add New Channel", callback_data="ch_add")])
+    rows.append([InlineKeyboardButton("➕ Choose & Add Channel", callback_data="ch_add")])
     rows.append([
         InlineKeyboardButton("▶️ Start All", callback_data="all_start"),
         InlineKeyboardButton("⏹ Stop All", callback_data="all_stop"),
@@ -845,8 +897,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
-    async with cache_lock:
-        rows = list(latest_history_cache)
+    rows = list(latest_history_cache)
     latest = get_issue_str(rows[0]) if rows else "N/A"
     await update.message.reply_text(
         "🔎 <b>BOT DIAGNOSTICS</b>\n"
@@ -863,37 +914,42 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not is_admin(update):
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception:
+        pass
 
     parts = query.data.split("|")
     action = parts[0]
 
     if action == "dash_home":
         admin_ui_state["awaiting_channel"] = False
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
     elif action == "ch_add":
         admin_ui_state["awaiting_channel"] = True
-        await query.edit_message_text(
-            "➕ <b>ADD NEW CHANNEL</b>\n\nBot ko channel mein <b>Admin</b> banayein, phir channel link (<code>https://t.me/yourchannel</code>) ya <code>@username</code> bhejein:",
+        await query.message.reply_text(
+            "📢 <b>DIRECT CHANNEL SELECTION</b>\n\n"
+            "1. Pehle bot ko apne channel mein <b>Admin</b> banayein.\n"
+            "2. Neeche <b>Choose Telegram Channel</b> button dabayein aur apna channel choose karein.",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dash_home")]]),
+            reply_markup=build_channel_picker_kb(),
         )
     elif action == "ch_open":
         ch_key = parts[1]
         if ch_key in channels_db:
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
     elif action == "ch_start":
         ch_key = parts[1]
         if ch_key in channels_db:
+            channels_db[ch_key]["running"] = True
             asyncio.create_task(start_channel_session(context.application, ch_key))
-            await asyncio.sleep(0.3)
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
     elif action == "ch_stop":
         ch_key = parts[1]
         if ch_key in channels_db:
+            channels_db[ch_key]["running"] = False
             asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-            await asyncio.sleep(0.3)
-            await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
     elif action == "ch_del":
         ch_key = parts[1]
         if ch_key in channels_db:
@@ -901,13 +957,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             del channels_db[ch_key]
             runtime_state.pop(ch_key, None)
             save_channels()
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
     elif action == "tm_pick_hr":
         ch_key = parts[1]
-        await query.edit_message_text("⏰ <b>STEP 1: SELECT HOUR (IST)</b>", parse_mode="HTML", reply_markup=build_hour_picker_kb(ch_key))
+        await safe_edit_message(query, "⏰ <b>STEP 1: SELECT HOUR (IST)</b>", build_hour_picker_kb(ch_key))
     elif action == "tm_hr":
         ch_key, hh = parts[1], parts[2]
-        await query.edit_message_text(f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", parse_mode="HTML", reply_markup=build_minute_picker_kb(ch_key, hh))
+        await safe_edit_message(query, f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", build_minute_picker_kb(ch_key, hh))
     elif action == "tm_save":
         ch_key, hhmm = parts[1], parts[2]
         if ch_key in channels_db:
@@ -916,62 +972,75 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 scheds.append(hhmm)
                 scheds.sort()
                 save_channels()
-            await query.edit_message_text(f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+            await safe_edit_message(query, f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
     elif action == "tm_manage":
         ch_key = parts[1]
-        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
+        await safe_edit_message(query, "🗓 <b>MANAGE SCHEDULES</b>", build_manage_times_kb(ch_key))
     elif action == "tm_del":
         ch_key, hhmm = parts[1], parts[2]
         if ch_key in channels_db and hhmm in channels_db[ch_key].get("schedules", []):
             channels_db[ch_key]["schedules"].remove(hhmm)
             save_channels()
-        await query.edit_message_text("🗓 <b>MANAGE SCHEDULES</b>", parse_mode="HTML", reply_markup=build_manage_times_kb(ch_key))
+        await safe_edit_message(query, "🗓 <b>MANAGE SCHEDULES</b>", build_manage_times_kb(ch_key))
     elif action == "lim_menu":
         ch_key = parts[1]
-        await query.edit_message_text("🎯 <b>SELECT ROUND LIMIT</b>", parse_mode="HTML", reply_markup=build_limit_kb(ch_key))
+        await safe_edit_message(query, "🎯 <b>SELECT ROUND LIMIT</b>", build_limit_kb(ch_key))
     elif action == "lim_set":
         ch_key, val = parts[1], int(parts[2])
         if ch_key in channels_db:
             channels_db[ch_key]["auto_stop_count"] = val
             save_channels()
-        await query.edit_message_text(build_channel_panel_text(ch_key), parse_mode="HTML", reply_markup=build_channel_panel_kb(ch_key))
+        await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
     elif action == "all_start":
         for ch_key in list(channels_db.keys()):
+            channels_db[ch_key]["running"] = True
             asyncio.create_task(start_channel_session(context.application, ch_key))
-        await asyncio.sleep(0.3)
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
     elif action == "all_stop":
         for ch_key in list(channels_db.keys()):
+            channels_db[ch_key]["running"] = False
             asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-        await asyncio.sleep(0.3)
-        await query.edit_message_text(build_dashboard_text(), parse_mode="HTML", reply_markup=build_dashboard_kb())
+        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
 
 
-async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update) or not admin_ui_state["awaiting_channel"]:
+async def on_chat_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update) or not update.message or not update.message.chat_shared:
         return
 
-    raw = (update.message.text or "").strip()
-    chat_target = normalize_channel(raw)
-    if not chat_target:
-        await update.message.reply_text("❌ Invalid link/username.")
+    shared = update.message.chat_shared
+    if shared.request_id != CHANNEL_PICK_REQUEST_ID:
         return
+
+    chat_id = shared.chat_id
+    title = shared.title or (f"@{shared.username}" if shared.username else f"Channel {chat_id}")
 
     try:
-        chat_obj = await context.bot.get_chat(chat_target)
+        chat_obj = await context.bot.get_chat(chat_id)
+        if chat_obj.title:
+            title = chat_obj.title
         me = await context.bot.get_me()
-        member = await context.bot.get_chat_member(chat_obj.id, me.id)
+        member = await context.bot.get_chat_member(chat_id, me.id)
         if member.status not in ("administrator", "creator"):
-            await update.message.reply_text("⚠️ Bot channel mein <b>Admin</b> nahi hai!", parse_mode="HTML")
+            admin_ui_state["awaiting_channel"] = False
+            await update.message.reply_text(
+                f"⚠️ Bot <b>{title}</b> mein <b>Admin</b> nahi hai! Pehle admin banayein, phir dobara choose karein.",
+                parse_mode="HTML",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
     except Exception as e:
-        await update.message.reply_text(f"❌ Error: <code>{e}</code>", parse_mode="HTML")
+        admin_ui_state["awaiting_channel"] = False
+        await update.message.reply_text(
+            f"❌ Channel verify nahi ho paya: <code>{e}</code>",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
+        )
         return
 
-    ch_key = str(chat_obj.id)
+    ch_key = str(chat_id)
     channels_db[ch_key] = {
-        "chat_id": chat_obj.id,
-        "title": chat_obj.title or str(chat_target),
+        "chat_id": chat_id,
+        "title": title,
         "schedules": channels_db.get(ch_key, {}).get("schedules", []),
         "auto_stop_count": channels_db.get(ch_key, {}).get("auto_stop_count", 0),
         "running": False,
@@ -981,10 +1050,41 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_ui_state["awaiting_channel"] = False
 
     await update.message.reply_text(
-        "✅ <b>Channel Saved!</b>\n\n" + build_channel_panel_text(ch_key),
+        f"✅ <b>{title}</b> direct select karke save ho gaya!",
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await update.message.reply_text(
+        build_channel_panel_text(ch_key),
         parse_mode="HTML",
         reply_markup=build_channel_panel_kb(ch_key),
     )
+
+
+async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update) or not update.message:
+        return
+
+    text = (update.message.text or "").strip()
+    if admin_ui_state["awaiting_channel"]:
+        if text == "❌ Cancel Selection":
+            admin_ui_state["awaiting_channel"] = False
+            await update.message.reply_text(
+                "❌ Channel selection cancelled.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            await update.message.reply_text(
+                build_dashboard_text(),
+                parse_mode="HTML",
+                reply_markup=build_dashboard_kb(),
+            )
+            return
+
+        await update.message.reply_text(
+            "⚠️ Link/username type karne ke bajay neeche <b>Choose Telegram Channel</b> button dabayein aur channel direct select karein.",
+            parse_mode="HTML",
+            reply_markup=build_channel_picker_kb(),
+        )
 
 
 async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -996,7 +1096,7 @@ async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==============================================================================
-# WEB SERVER FOR RENDER WEB SERVICE + TELEGRAM BOT RUNNER
+# WEB SERVER + TELEGRAM BOT RUNNER
 # ==============================================================================
 async def health_handler(request):
     return web.Response(text="OK - Bot is running")
@@ -1006,15 +1106,26 @@ async def run_all():
     global http_session
     load_channels()
 
-    connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300, family=socket.AF_INET)
     http_session = aiohttp.ClientSession(connector=connector)
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .connect_timeout(8.0)
+        .read_timeout(12.0)
+        .write_timeout(12.0)
+        .get_updates_connect_timeout(8.0)
+        .get_updates_read_timeout(15.0)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.StatusUpdate.CHAT_SHARED, on_chat_shared))
     app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker_debug))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
+    app.add_error_handler(error_handler)
 
     web_app = web.Application()
     web_app.router.add_get("/", health_handler)
@@ -1034,9 +1145,11 @@ async def run_all():
     try:
         await app.bot.delete_webhook(drop_pending_updates=True)
         await app.updater.start_polling(
+            poll_interval=0.25,
+            timeout=10,
             allowed_updates=Update.ALL_TYPES,
             drop_pending_updates=True,
-            error_callback=lambda exc: logger.warning(f"Polling notice: {exc}"),
+            error_callback=lambda exc: None,
         )
     except Exception as e:
         logger.warning(f"Initial polling note: {e}")
