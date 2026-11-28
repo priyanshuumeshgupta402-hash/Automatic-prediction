@@ -39,7 +39,7 @@ if not BOT_TOKEN:
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 PORT = int(os.getenv("PORT", "10000"))
 
-API_URL = "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
+API_URL = "automatic-prediction1.nanna77216.workers.dev"
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
 
