@@ -1,0 +1,23 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & local configs
+.env
+.env.*
+!.env.example
+venv/
+env/
+.venv/
+
+# Runtime bot data & logs
+channels_data.json
+*.log
+
+# IDE & OS temporary files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
