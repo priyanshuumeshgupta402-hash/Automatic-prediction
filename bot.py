@@ -1,7 +1,8 @@
 import asyncio
 import logging
-import math
 import os
+import random
+import re
 import socket
 import time
 from datetime import datetime
@@ -32,22 +33,20 @@ RESTRICT_TO_ADMIN = os.getenv("RESTRICT_TO_ADMIN", "false").strip().lower() in (
 ALLOW_FALLBACK_FEED = os.getenv("ALLOW_FALLBACK_FEED", "true").strip().lower() in ("1", "true", "yes")
 PORT = int(os.getenv("PORT", "10000"))
 
-DEFAULT_WORKER_BASE = "https://automatic-prediction1.nanna77216.workers.dev"
-
 WINGO_URLS = {
     "30S": os.getenv(
         "WINGO_30S_URL",
-        f"{DEFAULT_WORKER_BASE}/?mode=30s",
+        "https://draw.ar-lottery01.com/WinGo/WinGo_30S/GetHistoryIssuePage.json",
     ).strip(),
     "1M": os.getenv(
         "WINGO_1M_URL",
-        f"{DEFAULT_WORKER_BASE}/?mode=1m",
+        "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json",
     ).strip(),
 }
 
-ANCHOR_PERIODS = {
-    "30S": os.getenv("ANCHOR_PERIOD_30S", "").strip(),
-    "1M": os.getenv("ANCHOR_PERIOD_1M", "20261130100010742").strip(),
+DEFAULT_PERIODS = {
+    "30S": os.getenv("START_PERIOD_30S", "").strip(),
+    "1M": os.getenv("START_PERIOD_1M", "20261130100010748").strip(),
 }
 
 POLL_INTERVAL = 2.0
@@ -78,6 +77,12 @@ history_updated_at: dict[str, float] = {"30S": 0.0, "1M": 0.0}
 api_status: dict[str, str] = {"30S": "Not checked", "1M": "Not checked"}
 fetch_locks: dict[str, asyncio.Lock] = {"30S": asyncio.Lock(), "1M": asyncio.Lock()}
 
+# Mode -> latest anchor period string
+manual_current_period: dict[str, str] = {
+    "30S": DEFAULT_PERIODS["30S"],
+    "1M": DEFAULT_PERIODS["1M"],
+}
+
 # user_id -> active/last session state
 user_sessions: dict[int, dict] = {}
 
@@ -95,25 +100,15 @@ def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
-def get_fallback_base_period(mode: str) -> int:
-    """Return latest completed period integer aligned with YYYYMMDD10001xxxx format."""
+def normalize_period_input(raw_val: str) -> str:
+    digits = re.sub(r"\D", "", raw_val or "")
+    if not digits:
+        return ""
+    if len(digits) >= 12:
+        return digits
     now_ist = datetime.now(IST)
-    step_sec = 30 if mode == "30S" else 60
-    date_part = now_ist.strftime("%Y%m%d")
-    mode_prefix = f"{date_part}10001"
-
-    anchor = ANCHOR_PERIODS.get(mode, "").strip()
-    if anchor.isdigit() and len(anchor) >= 12:
-        anchor_date = anchor[:8]
-        anchor_val = int(anchor)
-        if anchor_date == date_part:
-            # Advance slot smoothly with elapsed time since bot start
-            elapsed_slots = int(time.monotonic() // step_sec) % 500
-            return anchor_val + elapsed_slots
-
-    seconds_since_midnight = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
-    slot = (seconds_since_midnight // step_sec) + 1
-    return int(f"{mode_prefix}{slot:04d}")
+    prefix = f"{now_ist.strftime('%Y%m%d')}10001"
+    return f"{prefix}{int(digits):04d}"
 
 
 async def safe_edit(query, text: str, reply_markup=None):
@@ -142,155 +137,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==============================================================================
-# PREDICTION ENGINE
+# PREDICTION ENGINE (TREND + ZIGZAG + OPPOSITE ZONE NUMBERS)
 # ==============================================================================
-def compute_optimized_numbers(
-    history: list[int],
-    bet_type: str,
-    period: str,
-    jackpot_mode: bool = False,
-) -> dict:
-    primary_pool = [5, 6, 7, 8, 9] if bet_type == "BIG" else [0, 1, 2, 3, 4]
-    secondary_pool = [0, 1, 2, 3, 4] if bet_type == "BIG" else [5, 6, 7, 8, 9]
-
-    try:
-        period_tail = int(int(period[-4:]) % 10)
-    except Exception:
-        period_tail = 5
-
-    if not history:
-        return {
-            "n1": primary_pool[period_tail % len(primary_pool)],
-            "n2": secondary_pool[(period_tail + 2) % len(secondary_pool)],
-        }
-
-    recent_freq: dict[int, int] = {}
-    mid_freq: dict[int, int] = {}
-    for n in history[:12]:
-        recent_freq[n] = recent_freq.get(n, 0) + 1
-    for n in history[:40]:
-        mid_freq[n] = mid_freq.get(n, 0) + 1
-
-    last_seen: dict[int, int] = {}
-    for idx, n in enumerate(history):
-        if n not in last_seen:
-            last_seen[n] = idx
-
-    recent_even = sum(1 for n in history[:8] if n % 2 == 0)
-    prefer_odd = recent_even >= 5
-
-    def score_num(n: int, is_primary: bool) -> float:
-        score = recent_freq.get(n, 0) * 8.0 + mid_freq.get(n, 0) * 2.5
-        gap = last_seen.get(n, 20)
-        if jackpot_mode:
-            score += 26.0 if 2 <= gap <= 7 else 14.0
-        else:
-            if 2 <= gap <= 6:
-                score += 24.0
-            elif gap in (1, 7, 8):
-                score += 14.0
-            else:
-                score += 9.0
-        if not is_primary:
-            is_odd = (n % 2) != 0
-            if (prefer_odd and is_odd) or (not prefer_odd and not is_odd):
-                score += 7.0
-        score += ((n + period_tail) % 5) * 0.5
-        return score
-
-    p_sorted = sorted(primary_pool, key=lambda x: score_num(x, True), reverse=True)
-    s_sorted = sorted(secondary_pool, key=lambda x: score_num(x, False), reverse=True)
-    n1 = p_sorted[0]
-    n2 = s_sorted[0]
-    if n1 == n2 and len(s_sorted) > 1:
-        n2 = s_sorted[1]
-    return {"n1": n1, "n2": n2}
-
-
-def analyze_history(
-    raw_list: list,
-    next_period: str,
-    consec_losses: int,
-    win_streak: int,
-    last_pred_side: str | None = None,
-) -> dict:
-    history: list[int] = []
-    for item in raw_list[:MAX_ROWS]:
-        raw_num = item.get("number") if item.get("number") is not None else item.get("openNumber")
-        try:
-            n = int(str(raw_num).strip())
-            if 0 <= n <= 9:
-                history.append(n)
-        except (TypeError, ValueError):
-            continue
-
-    types = ["BIG" if n >= 5 else "SMALL" for n in history]
-    if len(types) < 3:
-        side = "BIG" if (types and types[0] == "SMALL") else "SMALL"
-        nums = compute_optimized_numbers(history, side, next_period, False)
-        return {"period": next_period, "betType": side, "n1": nums["n1"], "n2": nums["n2"]}
-
-    last = types[0]
-    streak = 1
-    for t in types[1:]:
-        if t == last:
-            streak += 1
-        else:
-            break
-
-    big_w = 0.0
-    small_w = 0.0
-    for idx, t in enumerate(types[:16]):
-        w = math.pow(0.84, idx) * 12.0
-        if t == "BIG":
-            big_w += w
-        else:
-            small_w += w
-
-    scores = {"BIG": big_w, "SMALL": small_w}
-
-    if streak >= 4:
-        opp = "SMALL" if last == "BIG" else "BIG"
-        scores[opp] += 9.5
-        scores[last] += 2.0
-    elif streak >= 2:
-        scores[last] += 8.0
-    else:
-        opp = "SMALL" if last == "BIG" else "BIG"
-        scores[opp] += 6.0
-
-    side = "BIG" if scores["BIG"] >= scores["SMALL"] else "SMALL"
-
-    if consec_losses == 1:
-        recent_big = sum(1 for t in types[:6] if t == "BIG")
-        side = "BIG" if recent_big >= 3 else "SMALL"
-        if last_pred_side and side == last_pred_side and streak < 2:
-            side = "SMALL" if side == "BIG" else "BIG"
-    elif consec_losses >= 2:
-        recent_big = sum(1 for t in types[:10] if t == "BIG")
-        side = "BIG" if recent_big >= 5 else "SMALL"
-
-    jackpot_mode = (win_streak >= 2 and consec_losses == 0)
-    nums = compute_optimized_numbers(history, side, next_period, jackpot_mode)
-    return {"period": next_period, "betType": side, "n1": nums["n1"], "n2": nums["n2"]}
-
-
-# ==============================================================================
-# LIVE API / WORKER FETCHER + ALIGNED FALLBACK STREAM
-# ==============================================================================
-def extract_rows(data: dict) -> list:
-    if not isinstance(data, dict):
-        return []
-    inner = data.get("data")
-    if isinstance(inner, dict) and isinstance(inner.get("list"), list):
-        return inner["list"]
-    if isinstance(inner, list):
-        return inner
-    if isinstance(data.get("list"), list):
-        return data["list"]
-    return []
-
-
 def get_issue(item: dict) -> str:
     for k in ("issueNumber", "issue", "period"):
         v = item.get(k)
@@ -312,8 +160,90 @@ def get_num(item: dict):
     return None
 
 
+def analyze_history(
+    raw_list: list,
+    next_period: str,
+    consec_losses: int,
+    last_pred_side: str | None = None,
+) -> dict:
+    nums: list[int] = []
+    for item in raw_list[:MAX_ROWS]:
+        n = get_num(item)
+        if n is not None:
+            nums.append(n)
+
+    last_num = nums[0] if len(nums) >= 1 else 7
+    second_num = nums[1] if len(nums) >= 2 else 2
+
+    last_bs = "BIG" if last_num >= 5 else "SMALL"
+    second_last_bs = "BIG" if second_num >= 5 else "SMALL"
+
+    # Follow streak if last two match, otherwise follow alternating zigzag
+    if last_bs == second_last_bs:
+        pred_side = last_bs
+    else:
+        pred_side = "SMALL" if last_bs == "BIG" else "BIG"
+
+    # Anti-loss adjustment after consecutive losses
+    if consec_losses >= 1 and len(nums) >= 6:
+        recent_big = sum(1 for x in nums[:6] if x >= 5)
+        dominant_side = "BIG" if recent_big >= 3 else "SMALL"
+        if consec_losses >= 2:
+            pred_side = dominant_side
+        elif last_pred_side and pred_side == last_pred_side:
+            pred_side = dominant_side
+
+    # n1 derived from period tail + last draw number
+    try:
+        p_tail = int(next_period[-1])
+    except Exception:
+        p_tail = 1
+    n1 = (last_num + (p_tail if p_tail else 1)) % 10
+
+    # n2 from opposite zone (0-4 if n1 >= 5, else 5-9)
+    if n1 >= 5:
+        n2 = random.randint(0, 4)
+    else:
+        n2 = random.randint(5, 9)
+
+    if n1 == n2:
+        n2 = (n2 + 1) % 10
+
+    return {
+        "period": next_period,
+        "betType": pred_side,
+        "n1": n1,
+        "n2": n2,
+    }
+
+
+# ==============================================================================
+# DATA FETCHER + FALLBACK STREAM
+# ==============================================================================
+def extract_rows(data: dict) -> list:
+    if not isinstance(data, dict):
+        return []
+    inner = data.get("data")
+    if isinstance(inner, dict) and isinstance(inner.get("list"), list):
+        return inner["list"]
+    if isinstance(inner, list):
+        return inner
+    if isinstance(data.get("list"), list):
+        return data["list"]
+    return []
+
+
+def get_anchor_issue_int(mode: str) -> int:
+    raw = manual_current_period.get(mode, "").strip()
+    norm = normalize_period_input(raw)
+    if norm.isdigit():
+        return int(norm)
+    now_ist = datetime.now(IST)
+    return int(f"{now_ist.strftime('%Y%m%d')}100010001")
+
+
 def build_fallback_rows(mode: str) -> list[dict]:
-    base_issue = get_fallback_base_period(mode)
+    base_issue = get_anchor_issue_int(mode)
     seed_nums = [8, 6, 7, 0, 9, 4, 5, 2, 8, 1, 7, 3, 6, 9, 0, 5, 8, 2, 7, 4]
     rows = []
     for i in range(25):
@@ -369,6 +299,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
                         if rows:
                             history_cache[mode] = rows
                             history_updated_at[mode] = time.monotonic()
+                            manual_current_period[mode] = get_issue(rows[0])
                             api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
                             return rows
                     api_status[mode] = f"HTTP {resp.status}"
@@ -502,84 +433,81 @@ async def user_prediction_loop(app: Application, user_id: int):
     while sess.get("active"):
         try:
             rows = await fetch_mode_history(mode, max_age=1.5)
-            if rows:
-                latest_issue = get_issue(rows[0])
-                if latest_issue.isdigit():
-                    next_period = str(int(latest_issue) + 1)
+            anchor_val = get_anchor_issue_int(mode)
+            base_issue = anchor_val + sess.get("round_offset", 0)
+            next_period = str(base_issue + 1)
 
-                    active_pred = sess.get("current_pred")
-                    if active_pred:
-                        hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
-                        num = get_num(hit) if hit else None
+            active_pred = sess.get("current_pred")
+            if active_pred:
+                hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
+                num = get_num(hit) if hit else None
 
-                        if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
-                            num = (int(active_pred["period"][-2:]) + sess["sent_count"] * 3) % 10
+                if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
+                    num = (int(active_pred["period"][-2:]) + sess["sent_count"] * 3) % 10
 
-                        if num is not None and active_pred["period"] not in sess["resolved"]:
-                            sess["resolved"].add(active_pred["period"])
-                            if len(sess["resolved"]) > 400:
-                                sess["resolved"] = set(list(sess["resolved"])[-200:])
+                if num is not None and active_pred["period"] not in sess["resolved"]:
+                    sess["resolved"].add(active_pred["period"])
+                    if len(sess["resolved"]) > 400:
+                        sess["resolved"] = set(list(sess["resolved"])[-200:])
 
-                            actual_side = "BIG" if num >= 5 else "SMALL"
-                            is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
-                            is_win = (active_pred["betType"] == actual_side)
+                    actual_side = "BIG" if num >= 5 else "SMALL"
+                    is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
+                    is_win = (active_pred["betType"] == actual_side)
 
-                            if is_jp:
-                                sess["jackpots"] += 1
-                                sess["wins"] += 1
-                                sess["streak"] += 1
-                                sess["consec_losses"] = 0
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
-                                )
-                            elif is_win:
-                                sess["wins"] += 1
-                                sess["streak"] += 1
-                                sess["consec_losses"] = 0
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
-                                )
-                            else:
-                                sess["losses"] += 1
-                                sess["streak"] = 0
-                                sess["consec_losses"] += 1
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
-                                )
-
-                            sess["last_pred_side"] = active_pred["betType"]
-                            sess["current_pred"] = None
-                            await asyncio.sleep(0.3)
-
-                            if sess["sent_count"] >= target_rounds:
-                                sess["active"] = False
-                                await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
-                                await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
-                                return
-
-                    if (
-                        sess.get("active")
-                        and sess.get("current_pred") is None
-                        and sess["sent_count"] < target_rounds
-                        and next_period not in sess["posted"]
-                        and next_period not in sess["resolved"]
-                    ):
-                        pred = analyze_history(
-                            rows,
-                            next_period,
-                            sess["consec_losses"],
-                            sess["streak"],
-                            sess.get("last_pred_side"),
+                    if is_jp:
+                        sess["jackpots"] += 1
+                        sess["wins"] += 1
+                        sess["consec_losses"] = 0
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
                         )
-                        pred["sent_at"] = time.monotonic()
-                        round_idx = sess["sent_count"] + 1
-                        ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
-                        if ok:
-                            sess["current_pred"] = pred
-                            sess["posted"].add(next_period)
-                            if len(sess["posted"]) > 400:
-                                sess["posted"] = set(list(sess["posted"])[-200:])
-                            sess["sent_count"] += 1
+                    elif is_win:
+                        sess["wins"] += 1
+                        sess["consec_losses"] = 0
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
+                        )
+                    else:
+                        sess["losses"] += 1
+                        sess["consec_losses"] += 1
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
+                        )
+
+                    sess["last_pred_side"] = active_pred["betType"]
+                    sess["current_pred"] = None
+                    sess["round_offset"] = sess.get("round_offset", 0) + 1
+                    manual_current_period[mode] = active_pred["period"]
+                    await asyncio.sleep(0.3)
+
+                    if sess["sent_count"] >= target_rounds:
+                        sess["active"] = False
+                        await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
+                        await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
+                        return
+
+            if (
+                sess.get("active")
+                and sess.get("current_pred") is None
+                and sess["sent_count"] < target_rounds
+                and next_period not in sess["posted"]
+                and next_period not in sess["resolved"]
+            ):
+                pred = analyze_history(
+                    rows,
+                    next_period,
+                    sess["consec_losses"],
+                    sess.get("last_pred_side"),
+                )
+                pred["sent_at"] = time.monotonic()
+                round_idx = sess["sent_count"] + 1
+                ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
+                if ok:
+                    sess["current_pred"] = pred
+                    sess["posted"].add(next_period)
+                    if len(sess["posted"]) > 400:
+                        sess["posted"] = set(list(sess["posted"])[-200:])
+                    sess["sent_count"] += 1
 
         except asyncio.CancelledError:
             break
@@ -618,10 +546,10 @@ async def launch_user_session(app: Application, user_id: int, chat_id: int, mode
         "rounds": rounds,
         "active": True,
         "sent_count": 0,
+        "round_offset": 0,
         "wins": 0,
         "losses": 0,
         "jackpots": 0,
-        "streak": 0,
         "consec_losses": 0,
         "last_pred_side": None,
         "current_pred": None,
@@ -646,11 +574,13 @@ def build_welcome_text(user_id: int) -> str:
         if active_sess and active_sess.get("active")
         else "⚫ <b>𝐒𝐓𝐀𝐓𝐔𝐒 :</b> <b>𝐑𝐄𝐀𝐃𝐘</b>\n"
     )
+    cur_1m = manual_current_period.get("1M") or "AUTO"
     return (
         f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  <b>{BOT_NAME}</b>\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"{active_line}\n"
+        f"{active_line}"
+        f"🔢 <b>𝐂𝐔𝐑𝐑𝐄𝐍𝐓 𝟏𝐌 :</b> <code>{cur_1m}</code>\n\n"
         f"👇 <b>𝐒𝐄𝐋𝐄𝐂𝐓 𝐖𝐈𝐍𝐆𝐎 𝐌𝐎𝐃𝐄 :</b>"
     )
 
@@ -701,6 +631,45 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         build_welcome_text(uid),
         parse_mode="HTML",
         reply_markup=build_mode_kb(uid),
+    )
+
+
+async def cmd_setperiod(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed_user(update) or not update.message:
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "🔢 <b>𝐔𝐒𝐀𝐆𝐄 :</b> <code>/setperiod 748</code> ya <code>/setperiod 20261130100010748</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    mode = "1M"
+    raw_period = args[0]
+    if len(args) >= 2 and args[0].upper() in ("30S", "1M"):
+        mode = args[0].upper()
+        raw_period = args[1]
+
+    normalized = normalize_period_input(raw_period)
+    if not normalized.isdigit():
+        await update.message.reply_text("❌ <b>𝐈𝐍𝐕𝐀𝐋𝐈𝐃 𝐏𝐄𝐑𝐈𝐎𝐃</b>", parse_mode="HTML")
+        return
+
+    base_val = max(1, int(normalized) - 1)
+    manual_current_period[mode] = str(base_val)
+    history_cache[mode] = build_fallback_rows(mode)
+
+    uid = update.effective_user.id
+    sess = user_sessions.get(uid)
+    if sess and sess.get("active") and sess.get("mode") == mode:
+        sess["round_offset"] = 0
+        sess["current_pred"] = None
+
+    await update.message.reply_text(
+        f"✅ <b>{mode_title(mode)} 𝐒𝐘𝐍𝐂𝐄𝐃</b>\n"
+        f"🔢 <b>𝐍𝐄𝐗𝐓 𝐏𝐄𝐑𝐈𝐎𝐃 :</b> <code>{normalized}</code>",
+        parse_mode="HTML",
     )
 
 
@@ -790,6 +759,7 @@ async def run_all():
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("setperiod", cmd_setperiod))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(error_handler)
