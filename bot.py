@@ -68,7 +68,6 @@ history_updated_at: dict[str, float] = {"30S": 0.0, "1M": 0.0}
 api_status: dict[str, str] = {"30S": "Not checked", "1M": "Not checked"}
 fetch_locks: dict[str, asyncio.Lock] = {"30S": asyncio.Lock(), "1M": asyncio.Lock()}
 
-# user_id -> active/last session state
 user_sessions: dict[int, dict] = {}
 
 
@@ -190,16 +189,21 @@ def analyze_history(
 # ==============================================================================
 # LIVE API FETCHER
 # ==============================================================================
-def extract_rows(data: dict) -> list:
+def extract_rows(data) -> list:
+    if isinstance(data, list):
+        return data
     if not isinstance(data, dict):
         return []
     inner = data.get("data")
-    if isinstance(inner, dict) and isinstance(inner.get("list"), list):
-        return inner["list"]
+    if isinstance(inner, dict):
+        for key in ("list", "rows", "records"):
+            if isinstance(inner.get(key), list):
+                return inner[key]
     if isinstance(inner, list):
         return inner
-    if isinstance(data.get("list"), list):
-        return data["list"]
+    for key in ("list", "rows", "records"):
+        if isinstance(data.get(key), list):
+            return data[key]
     return []
 
 
@@ -210,9 +214,6 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
         return cached
 
     lock = fetch_locks[mode]
-    if lock.locked():
-        return cached
-
     async with lock:
         now2 = time.monotonic()
         cached2 = history_cache.get(mode, [])
@@ -224,6 +225,10 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
             return cached2
 
         base_url = WINGO_URLS.get(mode, "").strip()
+        if not base_url:
+            api_status[mode] = "Missing URL"
+            return cached2
+
         ts = int(datetime.now().timestamp() * 1000)
         sep = "&" if "?" in base_url else "?"
         headers = {
@@ -242,6 +247,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
             ) as resp:
                 if resp.status != 200:
                     api_status[mode] = f"HTTP {resp.status}"
+                    logger.warning("[%s] API returned HTTP %s", mode, resp.status)
                     return cached2
 
                 data = await resp.json(content_type=None)
@@ -251,6 +257,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
                 ]
                 if not rows:
                     api_status[mode] = "Empty draw rows"
+                    logger.warning("[%s] API returned empty/unparsed rows", mode)
                     return cached2
 
                 history_cache[mode] = rows
@@ -260,7 +267,8 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            api_status[mode] = type(e).__name__
+            api_status[mode] = f"{type(e).__name__}: {e}"
+            logger.warning("[%s] Fetch error: %s", mode, api_status[mode])
             return cached2
 
 
@@ -278,7 +286,8 @@ async def background_poller():
                 backoff = min(6.0, backoff * 1.4)
         except asyncio.CancelledError:
             break
-        except Exception:
+        except Exception as e:
+            logger.warning("Background poller error: %s", e)
             backoff = min(6.0, backoff * 1.4)
         await asyncio.sleep(backoff)
 
@@ -379,6 +388,7 @@ async def user_prediction_loop(app: Application, user_id: int):
     chat_id = sess["chat_id"]
     mode = sess["mode"]
     target_rounds = sess["rounds"]
+    notified_feed_issue = False
 
     await asyncio.sleep(0.5)
 
@@ -454,6 +464,16 @@ async def user_prediction_loop(app: Application, user_id: int):
                             if len(sess["posted"]) > 400:
                                 sess["posted"] = set(list(sess["posted"])[-200:])
                             sess["sent_count"] += 1
+            elif not notified_feed_issue:
+                notified_feed_issue = True
+                await app.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"⚠️ <b>Feed Issue ({mode}):</b> <code>{api_status.get(mode)}</code>\n"
+                        f"Retrying live data..."
+                    ),
+                    parse_mode="HTML",
+                )
 
         except asyncio.CancelledError:
             break
@@ -630,6 +650,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit(query, build_welcome_text(uid), build_mode_kb(uid))
 
     elif action == "feed_status":
+        await fetch_mode_history("30S", max_age=0.0)
+        await fetch_mode_history("1M", max_age=0.0)
         text = (
             f"<b>{BOT_NAME}</b>\n\n"
             f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
