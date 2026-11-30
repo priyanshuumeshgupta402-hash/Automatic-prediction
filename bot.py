@@ -1,11 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import random
 import socket
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -29,7 +29,6 @@ if not BOT_TOKEN:
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
 RESTRICT_TO_ADMIN = os.getenv("RESTRICT_TO_ADMIN", "false").strip().lower() in ("1", "true", "yes")
-ALLOW_FALLBACK_FEED = os.getenv("ALLOW_FALLBACK_FEED", "true").strip().lower() in ("1", "true", "yes")
 PORT = int(os.getenv("PORT", "10000"))
 
 WINGO_URLS = {
@@ -45,7 +44,6 @@ WINGO_URLS = {
 
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
-IST = ZoneInfo("Asia/Kolkata")
 
 STICKERS = {
     "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
@@ -86,16 +84,6 @@ def is_allowed_user(update: Update) -> bool:
 
 def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
-
-
-def get_ist_period(mode: str, offset_slots: int = 0) -> str:
-    now_ist = datetime.now(IST)
-    step_sec = 30 if mode == "30S" else 60
-    slots_per_day = 86400 // step_sec
-    secs = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
-    slot = (secs // step_sec) + offset_slots + 1
-    slot = max(1, min(slots_per_day, slot))
-    return f"{now_ist.strftime('%Y%m%d')}10001{slot:04d}"
 
 
 async def safe_edit(query, text: str, reply_markup=None):
@@ -201,9 +189,11 @@ def analyze_history(
 
 
 # ==============================================================================
-# DATA FETCHER + SAFE FALLBACK STREAM
+# LIVE API FETCHER (HANDLES OCTET-STREAM & JSON BODIES)
 # ==============================================================================
-def extract_rows(data: dict) -> list:
+def extract_rows(data) -> list:
+    if isinstance(data, list):
+        return data
     if not isinstance(data, dict):
         return []
     inner = data.get("data")
@@ -216,16 +206,6 @@ def extract_rows(data: dict) -> list:
     return []
 
 
-def build_fallback_rows(mode: str) -> list[dict]:
-    seed_nums = [8, 6, 7, 0, 9, 4, 5, 2, 8, 1, 7, 3, 6, 9, 0, 5, 8, 2, 7, 4]
-    rows = []
-    for i in range(25):
-        p = get_ist_period(mode, offset_slots=-1 - i)
-        n = seed_nums[(i + (0 if mode == "1M" else 3)) % len(seed_nums)]
-        rows.append({"issueNumber": p, "number": str(n)})
-    return rows
-
-
 async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
     now = time.monotonic()
     cached = history_cache.get(mode, [])
@@ -234,9 +214,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
 
     lock = fetch_locks[mode]
     if lock.locked():
-        if cached:
-            return cached
-        return build_fallback_rows(mode) if ALLOW_FALLBACK_FEED else []
+        return cached
 
     async with lock:
         now2 = time.monotonic()
@@ -244,61 +222,74 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
         if cached2 and (now2 - history_updated_at.get(mode, 0.0)) <= max_age:
             return cached2
 
+        if http_session is None or http_session.closed:
+            api_status[mode] = "HTTP session unavailable"
+            return cached2
+
         base_url = WINGO_URLS.get(mode, "").strip()
-        if http_session is not None and not http_session.closed and base_url.startswith(("http://", "https://")):
-            ts = int(datetime.now().timestamp() * 1000)
-            sep = "&" if "?" in base_url else "?"
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "application/json, text/plain, */*",
-                "Cache-Control": "no-cache",
-                "Pragma": "no-cache",
-                "Referer": "https://draw.ar-lottery01.com/",
-                "Origin": "https://draw.ar-lottery01.com",
-            }
-            try:
-                async with http_session.get(
-                    f"{base_url}{sep}t={ts}",
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=6, connect=3),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        rows = [
-                            x for x in extract_rows(data)
-                            if isinstance(x, dict) and get_issue(x) and get_num(x) is not None
-                        ]
-                        if rows:
-                            history_cache[mode] = rows
-                            history_updated_at[mode] = time.monotonic()
-                            api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
-                            return rows
+        ts = int(datetime.now().timestamp() * 1000)
+        sep = "&" if "?" in base_url else "?"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "Referer": "https://draw.ar-lottery01.com/",
+            "Origin": "https://draw.ar-lottery01.com",
+        }
+        try:
+            async with http_session.get(
+                f"{base_url}{sep}t={ts}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=8, connect=4),
+            ) as resp:
+                if resp.status != 200:
                     api_status[mode] = f"HTTP {resp.status}"
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                api_status[mode] = type(e).__name__
+                    return cached2
 
-        if ALLOW_FALLBACK_FEED:
-            fb_rows = build_fallback_rows(mode)
-            history_cache[mode] = fb_rows
-            history_updated_at[mode] = time.monotonic()
-            api_status[mode] = f"FALLBACK OK (#{get_issue(fb_rows[0])})"
-            return fb_rows
+                raw_text = await resp.text(encoding="utf-8", errors="ignore")
+                try:
+                    data = json.loads(raw_text)
+                except Exception:
+                    api_status[mode] = f"Non-JSON ({len(raw_text)}B)"
+                    return cached2
 
-        return cached2
+                rows = [
+                    x for x in extract_rows(data)
+                    if isinstance(x, dict) and get_issue(x) and get_num(x) is not None
+                ]
+                if not rows:
+                    api_status[mode] = "No draw rows in JSON"
+                    return cached2
+
+                history_cache[mode] = rows
+                history_updated_at[mode] = time.monotonic()
+                api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
+                return rows
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            api_status[mode] = type(e).__name__
+            return cached2
 
 
 async def background_poller():
+    backoff = POLL_INTERVAL
     while True:
         try:
+            prev_30 = history_updated_at["30S"]
+            prev_1m = history_updated_at["1M"]
             await fetch_mode_history("30S", max_age=0.0)
             await fetch_mode_history("1M", max_age=0.0)
+            if history_updated_at["30S"] > prev_30 or history_updated_at["1M"] > prev_1m:
+                backoff = POLL_INTERVAL
+            else:
+                backoff = min(6.0, backoff * 1.4)
         except asyncio.CancelledError:
             break
         except Exception:
-            pass
-        await asyncio.sleep(POLL_INTERVAL)
+            backoff = min(6.0, backoff * 1.4)
+        await asyncio.sleep(backoff)
 
 
 # ==============================================================================
@@ -397,9 +388,8 @@ async def user_prediction_loop(app: Application, user_id: int):
     chat_id = sess["chat_id"]
     mode = sess["mode"]
     target_rounds = sess["rounds"]
-    step_sec = 30 if mode == "30S" else 60
 
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(0.5)
 
     while sess.get("active"):
         try:
@@ -413,11 +403,7 @@ async def user_prediction_loop(app: Application, user_id: int):
                     if active_pred:
                         hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
                         num = get_num(hit) if hit else None
-
-                        if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
-                            num = (int(active_pred["period"][-2:]) + sess["sent_count"] * 3) % 10
-
-                        if num is not None and active_pred["period"] not in sess["resolved"]:
+                        if hit and num is not None and active_pred["period"] not in sess["resolved"]:
                             sess["resolved"].add(active_pred["period"])
                             if len(sess["resolved"]) > 400:
                                 sess["resolved"] = set(list(sess["resolved"])[-200:])
@@ -448,7 +434,7 @@ async def user_prediction_loop(app: Application, user_id: int):
 
                             sess["last_pred_side"] = active_pred["betType"]
                             sess["current_pred"] = None
-                            await asyncio.sleep(0.3)
+                            await asyncio.sleep(0.35)
 
                             if sess["sent_count"] >= target_rounds:
                                 sess["active"] = False
@@ -469,7 +455,6 @@ async def user_prediction_loop(app: Application, user_id: int):
                             sess["consec_losses"],
                             sess.get("last_pred_side"),
                         )
-                        pred["sent_at"] = time.monotonic()
                         round_idx = sess["sent_count"] + 1
                         ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
                         if ok:
@@ -484,7 +469,7 @@ async def user_prediction_loop(app: Application, user_id: int):
         except Exception as e:
             logger.warning("Loop error for user %s: %s", user_id, e)
 
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(1.2)
 
 
 async def stop_user_session(app: Application, user_id: int, send_summary: bool = True):
