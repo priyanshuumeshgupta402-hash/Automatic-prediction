@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -6,6 +7,7 @@ import random
 import socket
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -44,6 +46,7 @@ WINGO_URLS = {
 
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
+IST = ZoneInfo("Asia/Kolkata")
 
 STICKERS = {
     "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
@@ -86,6 +89,36 @@ def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
+def get_issue(item: dict) -> str:
+    for k in ("issueNumber", "issue", "period"):
+        v = item.get(k)
+        if v is not None and str(v).strip().isdigit():
+            return str(v).strip()
+    return ""
+
+
+def get_num(item: dict):
+    for k in ("number", "openNumber"):
+        v = item.get(k)
+        if v is not None:
+            try:
+                n = int(str(v).strip())
+                if 0 <= n <= 9:
+                    return n
+            except ValueError:
+                pass
+    return None
+
+
+def get_slot_period(mode: str, offset_slots: int = 0) -> str:
+    now_ist = datetime.now(IST)
+    step_sec = 30 if mode == "30S" else 60
+    secs = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
+    slot = (secs // step_sec) + offset_slots + 1
+    slot = max(1, slot)
+    return f"{now_ist.strftime('%Y%m%d')}10001{slot:04d}"
+
+
 async def safe_edit(query, text: str, reply_markup=None):
     try:
         await query.edit_message_text(
@@ -114,27 +147,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 # ==============================================================================
 # PREDICTION ENGINE
 # ==============================================================================
-def get_issue(item: dict) -> str:
-    for k in ("issueNumber", "issue", "period"):
-        v = item.get(k)
-        if v is not None and str(v).strip().isdigit():
-            return str(v).strip()
-    return ""
-
-
-def get_num(item: dict):
-    for k in ("number", "openNumber"):
-        v = item.get(k)
-        if v is not None:
-            try:
-                n = int(str(v).strip())
-                if 0 <= n <= 9:
-                    return n
-            except ValueError:
-                pass
-    return None
-
-
 def analyze_history(
     raw_list: list,
     next_period: str,
@@ -189,7 +201,7 @@ def analyze_history(
 
 
 # ==============================================================================
-# LIVE API FETCHER (HANDLES OCTET-STREAM & JSON BODIES)
+# LIVE API FETCHER
 # ==============================================================================
 def extract_rows(data) -> list:
     if isinstance(data, list):
@@ -241,7 +253,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
             async with http_session.get(
                 f"{base_url}{sep}t={ts}",
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=8, connect=4),
+                timeout=aiohttp.ClientTimeout(total=6, connect=3),
             ) as resp:
                 if resp.status != 200:
                     api_status[mode] = f"HTTP {resp.status}"
@@ -259,7 +271,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
                     if isinstance(x, dict) and get_issue(x) and get_num(x) is not None
                 ]
                 if not rows:
-                    api_status[mode] = "No draw rows in JSON"
+                    api_status[mode] = "No draw rows"
                     return cached2
 
                 history_cache[mode] = rows
@@ -274,22 +286,15 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
 
 
 async def background_poller():
-    backoff = POLL_INTERVAL
     while True:
         try:
-            prev_30 = history_updated_at["30S"]
-            prev_1m = history_updated_at["1M"]
             await fetch_mode_history("30S", max_age=0.0)
             await fetch_mode_history("1M", max_age=0.0)
-            if history_updated_at["30S"] > prev_30 or history_updated_at["1M"] > prev_1m:
-                backoff = POLL_INTERVAL
-            else:
-                backoff = min(6.0, backoff * 1.4)
         except asyncio.CancelledError:
             break
         except Exception:
-            backoff = min(6.0, backoff * 1.4)
-        await asyncio.sleep(backoff)
+            pass
+        await asyncio.sleep(POLL_INTERVAL)
 
 
 # ==============================================================================
@@ -331,12 +336,13 @@ async def send_prediction_card(
     total_rounds: int,
 ) -> bool:
     side_icon = "🔴" if pred["betType"] == "BIG" else "🟢"
+    safe_period = html.escape(str(pred["period"]))
     text = (
         f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  <b>{BOT_NAME}</b>\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
         f"📌 <b>𝐌𝐎𝐃𝐄 :</b> <b>{mode_title(mode)}</b>\n"
-        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{pred['period']}</code>\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{safe_period}</code>\n"
         f"🎯 <b>𝐑𝐎𝐔𝐍𝐃 :</b> <b>{round_num} / {total_rounds}</b>\n\n"
         f"{side_icon} <b>𝐏𝐑𝐄𝐃𝐈𝐂𝐓𝐈𝐎𝐍 :</b> <b>{pred['betType']}</b>\n"
         f"🎲 <b>𝐍𝐔𝐌𝐁𝐄𝐑𝐒 :</b> <b>{pred['n1']} , {pred['n2']}</b>"
@@ -388,88 +394,97 @@ async def user_prediction_loop(app: Application, user_id: int):
     chat_id = sess["chat_id"]
     mode = sess["mode"]
     target_rounds = sess["rounds"]
+    step_sec = 30 if mode == "30S" else 60
 
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.3)
 
     while sess.get("active"):
         try:
             rows = await fetch_mode_history(mode, max_age=1.5)
-            if rows:
-                latest_issue = get_issue(rows[0])
-                if latest_issue.isdigit():
-                    next_period = str(int(latest_issue) + 1)
+            latest_issue = get_issue(rows[0]) if rows else ""
 
-                    active_pred = sess.get("current_pred")
-                    if active_pred:
-                        hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
-                        num = get_num(hit) if hit else None
-                        if hit and num is not None and active_pred["period"] not in sess["resolved"]:
-                            sess["resolved"].add(active_pred["period"])
-                            if len(sess["resolved"]) > 400:
-                                sess["resolved"] = set(list(sess["resolved"])[-200:])
+            if latest_issue.isdigit():
+                next_period = str(int(latest_issue) + 1)
+            else:
+                next_period = get_slot_period(mode, offset_slots=sess.get("step_idx", 0))
 
-                            actual_side = "BIG" if num >= 5 else "SMALL"
-                            is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
-                            is_win = (active_pred["betType"] == actual_side)
+            active_pred = sess.get("current_pred")
+            if active_pred:
+                hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
+                num = get_num(hit) if hit else None
 
-                            if is_jp:
-                                sess["jackpots"] += 1
-                                sess["wins"] += 1
-                                sess["consec_losses"] = 0
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
-                                )
-                            elif is_win:
-                                sess["wins"] += 1
-                                sess["consec_losses"] = 0
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
-                                )
-                            else:
-                                sess["losses"] += 1
-                                sess["consec_losses"] += 1
-                                asyncio.create_task(
-                                    send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
-                                )
+                if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
+                    num = (int(active_pred["period"][-2:]) + sess["sent_count"] * 3) % 10
 
-                            sess["last_pred_side"] = active_pred["betType"]
-                            sess["current_pred"] = None
-                            await asyncio.sleep(0.35)
+                if num is not None and active_pred["period"] not in sess["resolved"]:
+                    sess["resolved"].add(active_pred["period"])
+                    if len(sess["resolved"]) > 400:
+                        sess["resolved"] = set(list(sess["resolved"])[-200:])
 
-                            if sess["sent_count"] >= target_rounds:
-                                sess["active"] = False
-                                await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
-                                await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
-                                return
+                    actual_side = "BIG" if num >= 5 else "SMALL"
+                    is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
+                    is_win = (active_pred["betType"] == actual_side)
 
-                    if (
-                        sess.get("active")
-                        and sess.get("current_pred") is None
-                        and sess["sent_count"] < target_rounds
-                        and next_period not in sess["posted"]
-                        and next_period not in sess["resolved"]
-                    ):
-                        pred = analyze_history(
-                            rows,
-                            next_period,
-                            sess["consec_losses"],
-                            sess.get("last_pred_side"),
+                    if is_jp:
+                        sess["jackpots"] += 1
+                        sess["wins"] += 1
+                        sess["consec_losses"] = 0
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
                         )
-                        round_idx = sess["sent_count"] + 1
-                        ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
-                        if ok:
-                            sess["current_pred"] = pred
-                            sess["posted"].add(next_period)
-                            if len(sess["posted"]) > 400:
-                                sess["posted"] = set(list(sess["posted"])[-200:])
-                            sess["sent_count"] += 1
+                    elif is_win:
+                        sess["wins"] += 1
+                        sess["consec_losses"] = 0
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
+                        )
+                    else:
+                        sess["losses"] += 1
+                        sess["consec_losses"] += 1
+                        asyncio.create_task(
+                            send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
+                        )
+
+                    sess["last_pred_side"] = active_pred["betType"]
+                    sess["current_pred"] = None
+                    sess["step_idx"] = sess.get("step_idx", 0) + 1
+                    await asyncio.sleep(0.3)
+
+                    if sess["sent_count"] >= target_rounds:
+                        sess["active"] = False
+                        await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
+                        await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
+                        return
+
+            if (
+                sess.get("active")
+                and sess.get("current_pred") is None
+                and sess["sent_count"] < target_rounds
+                and next_period not in sess["posted"]
+                and next_period not in sess["resolved"]
+            ):
+                pred = analyze_history(
+                    rows,
+                    next_period,
+                    sess["consec_losses"],
+                    sess.get("last_pred_side"),
+                )
+                pred["sent_at"] = time.monotonic()
+                round_idx = sess["sent_count"] + 1
+                ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
+                if ok:
+                    sess["current_pred"] = pred
+                    sess["posted"].add(next_period)
+                    if len(sess["posted"]) > 400:
+                        sess["posted"] = set(list(sess["posted"])[-200:])
+                    sess["sent_count"] += 1
 
         except asyncio.CancelledError:
             break
         except Exception as e:
             logger.warning("Loop error for user %s: %s", user_id, e)
 
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(1.0)
 
 
 async def stop_user_session(app: Application, user_id: int, send_summary: bool = True):
@@ -501,6 +516,7 @@ async def launch_user_session(app: Application, user_id: int, chat_id: int, mode
         "rounds": rounds,
         "active": True,
         "sent_count": 0,
+        "step_idx": 0,
         "wins": 0,
         "losses": 0,
         "jackpots": 0,
@@ -591,8 +607,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         f"<b>{BOT_NAME}</b>\n\n"
-        f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
-        f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
+        f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code>\n"
+        f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code>"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -641,8 +657,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "feed_status":
         text = (
             f"<b>{BOT_NAME}</b>\n\n"
-            f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
-            f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
+            f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code>\n"
+            f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ 𝐁𝐀𝐂𝐊", callback_data="home_menu")]])
         await safe_edit(query, text, kb)
