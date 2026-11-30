@@ -1,24 +1,39 @@
+from __future__ import annotations
+
 import asyncio
-import html
 import json
 import logging
 import os
 import random
-import re
+import signal
 import socket
 import time
+import uuid
+from collections import deque
 from datetime import datetime
 
 import aiohttp
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, Conflict, InvalidToken, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
 )
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+try:
+    from curl_cffi.requests import AsyncSession as CffiAsyncSession
+except ImportError:
+    CffiAsyncSession = None
 
 # ==============================================================================
 # CONFIGURATION — YT X PREDICT BOT
@@ -27,11 +42,30 @@ BOT_NAME = "𝐘𝐓 𝐗 𝐏𝐑𝐄𝐃𝐈𝐂𝐓 𝐁𝐎𝐓"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is missing.")
+    raise RuntimeError(
+        "BOT_TOKEN environment variable is missing. "
+        "Set BOT_TOKEN in your environment or .env file before starting."
+    )
 
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
-RESTRICT_TO_ADMIN = os.getenv("RESTRICT_TO_ADMIN", "false").strip().lower() in ("1", "true", "yes")
-PORT = int(os.getenv("PORT", "10000"))
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+ADMIN_ID = _env_int("ADMIN_ID", 8544733983)
+RESTRICT_TO_ADMIN = os.getenv("RESTRICT_TO_ADMIN", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+PORT = _env_int("PORT", 10000)
 
 WINGO_URLS = {
     "30S": os.getenv(
@@ -44,22 +78,17 @@ WINGO_URLS = {
     ).strip(),
 }
 
-# Initial 4-digit period counter (can be updated anytime via /period 0779)
-INITIAL_4DIGIT = {
-    "30S": int(re.sub(r"\D", "", os.getenv("START_4D_30S", "779")) or "779"),
-    "1M": int(re.sub(r"\D", "", os.getenv("START_4D_1M", "779")) or "779"),
-}
-
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
+ROUND_WAIT_LIMIT = {"30S": 75.0, "1M": 140.0}
 
 STICKERS = {
-    "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
-    "section_close":  "CAACAgUAAxkBAAEk_MxrCWKV_ANua66UYJhAzBF2hHVbyQACTCUAAmU_qFfxvww3XdQgBD0E",
+    "section_start": "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
+    "section_close": "CAACAgUAAxkBAAEk_MxrCWKV_ANua66UYJhAzBF2hHVbyQACTCUAAmU_qFfxvww3XdQgBD0E",
     "level_maintain": "CAACAgUAAxkBAAElBc1rCq1sSB23XpDD8bHbNzkIOZrVtgAC4hUAAvyUKVbTrU112slh-D0E",
-    "win":            "CAACAgUAAxkBAAEk_NRrCWKq3k5TRbLJI9H6YkCLZa78ZwACKCIAAu60wVVcCHmfrif4pT0E",
-    "jackpot":        "CAACAgUAAxkBAAEk_NprCWLVq8kDX_Q4RkkTJ5vqO2a_OwACKR0AApV9wVYU5JwSyUxJ0z0E",
-    "loss":           "CAACAgUAAxkBAAElBclrCqzTeGt0aU0_ekNsDCFi67zt5wACDSMAAgnu2FVZ5e88GDnklT0E",
+    "win": "CAACAgUAAxkBAAEk_NRrCWKq3k5TRbLJI9H6YkCLZa78ZwACKCIAAu60wVVcCHmfrif4pT0E",
+    "jackpot": "CAACAgUAAxkBAAEk_NprCWLVq8kDX_Q4RkkTJ5vqO2a_OwACKR0AApV9wVYU5JwSyUxJ0z0E",
+    "loss": "CAACAgUAAxkBAAElBclrCqzTeGt0aU0_ekNsDCFi67zt5wACDSMAAgnu2FVZ5e88GDnklT0E",
 }
 
 logging.basicConfig(
@@ -72,19 +101,31 @@ logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
 logger = logging.getLogger("YTXPredictBot")
 
 http_session: aiohttp.ClientSession | None = None
+cffi_session = None
 history_cache: dict[str, list] = {"30S": [], "1M": []}
 history_updated_at: dict[str, float] = {"30S": 0.0, "1M": 0.0}
 api_status: dict[str, str] = {"30S": "Not checked", "1M": "Not checked"}
-fetch_locks: dict[str, asyncio.Lock] = {"30S": asyncio.Lock(), "1M": asyncio.Lock()}
-
-# Next 4-digit period number to post for each mode
-next_4digit_counter: dict[str, int] = {
-    "30S": INITIAL_4DIGIT["30S"],
-    "1M": INITIAL_4DIGIT["1M"],
-}
+fetch_locks: dict[str, asyncio.Lock] = {}
+user_locks: dict[int, asyncio.Lock] = {}
 
 # user_id -> active/last session state
 user_sessions: dict[int, dict] = {}
+
+
+def get_fetch_lock(mode: str) -> asyncio.Lock:
+    lock = fetch_locks.get(mode)
+    if lock is None:
+        lock = asyncio.Lock()
+        fetch_locks[mode] = lock
+    return lock
+
+
+def get_user_lock(user_id: int) -> asyncio.Lock:
+    lock = user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        user_locks[user_id] = lock
+    return lock
 
 
 def is_allowed_user(update: Update) -> bool:
@@ -100,10 +141,6 @@ def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
-def format_4d(num_val: int) -> str:
-    return f"{max(0, int(num_val)) % 10000:04d}"
-
-
 async def safe_edit(query, text: str, reply_markup=None):
     try:
         await query.edit_message_text(
@@ -112,9 +149,10 @@ async def safe_edit(query, text: str, reply_markup=None):
             reply_markup=reply_markup,
         )
     except BadRequest as e:
-        if "message is not modified" in str(e).lower():
+        msg = str(e).lower()
+        if "message is not modified" in msg or "message to edit not found" in msg:
             return
-        raise
+        logger.warning("Edit message error: %s", e)
     except (TimedOut, NetworkError):
         pass
 
@@ -126,7 +164,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(err, (TimedOut, NetworkError)):
         logger.warning("Transient network issue: %s", err)
         return
-    logger.error("Unhandled bot error: %s", err)
+    logger.error("Unhandled bot error: %s", err, exc_info=err)
 
 
 # ==============================================================================
@@ -135,12 +173,14 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 def get_issue(item: dict) -> str:
     for k in ("issueNumber", "issue", "period"):
         v = item.get(k)
-        if v is not None and str(v).strip().isdigit():
-            return str(v).strip()
+        if v is not None:
+            s = str(v).strip()
+            if s.isdigit():
+                return s
     return ""
 
 
-def get_num(item: dict):
+def get_num(item: dict) -> int | None:
     for k in ("number", "openNumber"):
         v = item.get(k)
         if v is not None:
@@ -155,7 +195,7 @@ def get_num(item: dict):
 
 def analyze_history(
     raw_list: list,
-    period_4d: str,
+    next_period: str,
     consec_losses: int,
     last_pred_side: str | None = None,
 ) -> dict:
@@ -185,7 +225,7 @@ def analyze_history(
             pred_side = dominant_side
 
     try:
-        p_tail = int(period_4d[-1])
+        p_tail = int(next_period[-1])
     except Exception:
         p_tail = 1
     n1 = (last_num + (p_tail if p_tail else 1)) % 10
@@ -199,7 +239,7 @@ def analyze_history(
         n2 = (n2 + 1) % 10
 
     return {
-        "period": period_4d,
+        "period": next_period,
         "betType": pred_side,
         "n1": n1,
         "n2": n2,
@@ -224,16 +264,26 @@ def extract_rows(data) -> list:
     return []
 
 
+def normalize_rows(raw_rows: list) -> list[dict]:
+    dedup: dict[str, dict] = {}
+    for x in raw_rows:
+        if not isinstance(x, dict):
+            continue
+        issue = get_issue(x)
+        num = get_num(x)
+        if issue and num is not None and issue not in dedup:
+            dedup[issue] = x
+    # Sort newest issue first so rows[0] is always the latest completed round
+    return sorted(dedup.values(), key=lambda r: int(get_issue(r)), reverse=True)
+
+
 async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
     now = time.monotonic()
     cached = history_cache.get(mode, [])
     if cached and (now - history_updated_at.get(mode, 0.0)) <= max_age:
         return cached
 
-    lock = fetch_locks[mode]
-    if lock.locked():
-        return cached
-
+    lock = get_fetch_lock(mode)
     async with lock:
         now2 = time.monotonic()
         cached2 = history_cache.get(mode, [])
@@ -245,45 +295,65 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
             return cached2
 
         base_url = WINGO_URLS.get(mode, "").strip()
+        if not base_url:
+            api_status[mode] = "URL not configured"
+            return cached2
+
         ts = int(datetime.now().timestamp() * 1000)
         sep = "&" if "?" in base_url else "?"
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
             "Accept": "application/json, text/plain, */*",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
             "Referer": "https://draw.ar-lottery01.com/",
             "Origin": "https://draw.ar-lottery01.com",
         }
+        url = f"{base_url}{sep}t={ts}"
+        raw_text: str | None = None
+        last_status: int | None = None
+
         try:
-            async with http_session.get(
-                f"{base_url}{sep}t={ts}",
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=6, connect=3),
-            ) as resp:
-                if resp.status != 200:
-                    api_status[mode] = f"HTTP {resp.status}"
-                    return cached2
+            # Prefer curl_cffi Chrome TLS impersonation when available (avoids Cloudflare 403)
+            if cffi_session is not None:
+                cffi_resp = await cffi_session.get(url, headers=headers, timeout=8)
+                last_status = cffi_resp.status_code
+                if last_status == 200:
+                    raw_text = cffi_resp.text
+            if raw_text is None:
+                async with http_session.get(
+                    url,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=8, connect=4),
+                ) as resp:
+                    last_status = resp.status
+                    if resp.status != 200:
+                        api_status[mode] = (
+                            f"HTTP {resp.status} (install curl-cffi for Cloudflare bypass)"
+                            if resp.status == 403 and cffi_session is None
+                            else f"HTTP {resp.status}"
+                        )
+                        return cached2
+                    raw_text = await resp.text(encoding="utf-8", errors="ignore")
 
-                raw_text = await resp.text(encoding="utf-8", errors="ignore")
-                try:
-                    data = json.loads(raw_text)
-                except Exception:
-                    api_status[mode] = f"Non-JSON ({len(raw_text)}B)"
-                    return cached2
+            try:
+                data = json.loads(raw_text)
+            except Exception:
+                api_status[mode] = f"Non-JSON ({len(raw_text)}B)"
+                return cached2
 
-                rows = [
-                    x for x in extract_rows(data)
-                    if isinstance(x, dict) and get_issue(x) and get_num(x) is not None
-                ]
-                if not rows:
-                    api_status[mode] = "No draw rows"
-                    return cached2
+            rows = normalize_rows(extract_rows(data))
+            if not rows:
+                api_status[mode] = "No draw rows in JSON"
+                return cached2
 
-                history_cache[mode] = rows
-                history_updated_at[mode] = time.monotonic()
-                api_status[mode] = f"LIVE OK (#{get_issue(rows[0])[-4:]})"
-                return rows
+            history_cache[mode] = rows
+            history_updated_at[mode] = time.monotonic()
+            api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
+            return rows
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -292,20 +362,39 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
 
 
 async def background_poller():
+    backoff = POLL_INTERVAL
     while True:
         try:
-            await fetch_mode_history("30S", max_age=0.0)
-            await fetch_mode_history("1M", max_age=0.0)
+            prev_30 = history_updated_at["30S"]
+            prev_1m = history_updated_at["1M"]
+            await asyncio.gather(
+                fetch_mode_history("30S", max_age=0.0),
+                fetch_mode_history("1M", max_age=0.0),
+            )
+            if history_updated_at["30S"] > prev_30 or history_updated_at["1M"] > prev_1m:
+                backoff = POLL_INTERVAL
+            else:
+                backoff = min(6.0, backoff * 1.4)
         except asyncio.CancelledError:
             break
         except Exception:
-            pass
-        await asyncio.sleep(POLL_INTERVAL)
+            backoff = min(6.0, backoff * 1.4)
+        await asyncio.sleep(backoff)
 
 
 # ==============================================================================
 # TELEGRAM SENDER & SESSION RUNNER
 # ==============================================================================
+def remember_period(period_set: set[str], period_queue: deque[str], period: str):
+    if period in period_set:
+        return
+    if len(period_queue) == period_queue.maxlen:
+        evicted = period_queue.popleft()
+        period_set.discard(evicted)
+    period_queue.append(period)
+    period_set.add(period)
+
+
 async def send_sticker_safe(bot, chat_id: int, key: str, fallback: str):
     fid = STICKERS.get(key)
     if fid:
@@ -315,7 +404,10 @@ async def send_sticker_safe(bot, chat_id: int, key: str, fallback: str):
         except Exception as e:
             logger.warning("Sticker %s failed -> %s: %s", key, chat_id, e)
     try:
-        await asyncio.wait_for(bot.send_message(chat_id=chat_id, text=fallback, parse_mode="HTML"), timeout=6)
+        await asyncio.wait_for(
+            bot.send_message(chat_id=chat_id, text=fallback, parse_mode="HTML"),
+            timeout=6,
+        )
     except Exception:
         pass
 
@@ -342,13 +434,12 @@ async def send_prediction_card(
     total_rounds: int,
 ) -> bool:
     side_icon = "🔴" if pred["betType"] == "BIG" else "🟢"
-    safe_period = html.escape(str(pred["period"])[-4:].zfill(4))
     text = (
         f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  <b>{BOT_NAME}</b>\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
         f"📌 <b>𝐌𝐎𝐃𝐄 :</b> <b>{mode_title(mode)}</b>\n"
-        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{safe_period}</code>\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{pred['period']}</code>\n"
         f"🎯 <b>𝐑𝐎𝐔𝐍𝐃 :</b> <b>{round_num} / {total_rounds}</b>\n\n"
         f"{side_icon} <b>𝐏𝐑𝐄𝐃𝐈𝐂𝐓𝐈𝐎𝐍 :</b> <b>{pred['betType']}</b>\n"
         f"🎲 <b>𝐍𝐔𝐌𝐁𝐄𝐑𝐒 :</b> <b>{pred['n1']} , {pred['n2']}</b>"
@@ -387,111 +478,144 @@ async def send_final_summary(bot, chat_id: int, sess: dict, reason: str):
         [InlineKeyboardButton("🔁 𝐍𝐄𝐖 𝐒𝐄𝐒𝐒𝐈𝐎𝐍", callback_data="home_menu")]
     ])
     try:
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
+        await asyncio.wait_for(
+            bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb),
+            timeout=8,
+        )
     except Exception:
         pass
 
 
-async def user_prediction_loop(app: Application, user_id: int):
+async def user_prediction_loop(app: Application, user_id: int, session_token: str):
     sess = user_sessions.get(user_id)
-    if not sess:
+    if not sess or sess.get("token") != session_token:
         return
 
     chat_id = sess["chat_id"]
     mode = sess["mode"]
     target_rounds = sess["rounds"]
-    step_sec = 30 if mode == "30S" else 60
+    max_wait = ROUND_WAIT_LIMIT.get(mode, 120.0)
 
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.5)
 
-    while sess.get("active"):
+    while sess.get("active") and user_sessions.get(user_id) is sess:
         try:
             rows = await fetch_mode_history(mode, max_age=1.5)
-            period_4d = format_4d(next_4digit_counter.get(mode, 779))
+            if rows:
+                latest_issue = get_issue(rows[0])
+                if latest_issue.isdigit():
+                    latest_int = int(latest_issue)
+                    next_period = str(latest_int + 1)
 
-            active_pred = sess.get("current_pred")
-            if active_pred:
-                hit = next(
-                    (x for x in rows if get_issue(x)[-4:].zfill(4) == active_pred["period"]),
-                    None,
-                )
-                num = get_num(hit) if hit else None
+                    active_pred = sess.get("current_pred")
+                    if active_pred:
+                        pred_period = active_pred["period"]
+                        pred_int = int(pred_period)
+                        hit = next((x for x in rows if get_issue(x) == pred_period), None)
+                        num = get_num(hit) if hit else None
 
-                if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
-                    num = (int(active_pred["period"][-2:]) + sess["sent_count"] * 3) % 10
+                        if hit and num is not None and pred_period not in sess["resolved"]:
+                            remember_period(sess["resolved"], sess["resolved_q"], pred_period)
 
-                if num is not None and active_pred["period"] not in sess["resolved"]:
-                    sess["resolved"].add(active_pred["period"])
-                    if len(sess["resolved"]) > 400:
-                        sess["resolved"] = set(list(sess["resolved"])[-200:])
+                            actual_side = "BIG" if num >= 5 else "SMALL"
+                            is_jp = num == active_pred["n1"] or num == active_pred["n2"]
+                            is_win = active_pred["betType"] == actual_side
 
-                    actual_side = "BIG" if num >= 5 else "SMALL"
-                    is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
-                    is_win = (active_pred["betType"] == actual_side)
+                            if is_jp:
+                                sess["jackpots"] += 1
+                                sess["wins"] += 1
+                                sess["consec_losses"] = 0
+                                await send_sticker_safe(
+                                    app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>"
+                                )
+                            elif is_win:
+                                sess["wins"] += 1
+                                sess["consec_losses"] = 0
+                                await send_sticker_safe(
+                                    app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>"
+                                )
+                            else:
+                                sess["losses"] += 1
+                                sess["consec_losses"] += 1
+                                await send_sticker_safe(
+                                    app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>"
+                                )
 
-                    if is_jp:
-                        sess["jackpots"] += 1
-                        sess["wins"] += 1
-                        sess["consec_losses"] = 0
-                        asyncio.create_task(
-                            send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
+                            sess["last_pred_side"] = active_pred["betType"]
+                            sess["current_pred"] = None
+                            await asyncio.sleep(0.35)
+
+                            if sess["sent_count"] >= target_rounds:
+                                sess["active"] = False
+                                await send_sticker_safe(
+                                    app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>"
+                                )
+                                await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
+                                return
+                        else:
+                            # Guard against missed draws or midnight day rollover freezing the session
+                            elapsed = time.monotonic() - active_pred.get("created_at", 0.0)
+                            passed_without_hit = latest_int > pred_int
+                            timed_out = elapsed > max_wait
+                            if passed_without_hit or timed_out:
+                                logger.info(
+                                    "Expiring unresolved period %s for user %s (latest=%s, elapsed=%.1fs)",
+                                    pred_period,
+                                    user_id,
+                                    latest_issue,
+                                    elapsed,
+                                )
+                                remember_period(sess["resolved"], sess["resolved_q"], pred_period)
+                                sess["current_pred"] = None
+                                sess["sent_count"] = max(0, sess["sent_count"] - 1)
+                                try:
+                                    await asyncio.wait_for(
+                                        app.bot.send_message(
+                                            chat_id=chat_id,
+                                            text=(
+                                                f"⏭ <b>𝐏𝐄𝐑𝐈𝐎𝐃</b> <code>{pred_period}</code> "
+                                                f"<b>𝐒𝐊𝐈𝐏𝐏𝐄𝐃 / 𝐑𝐎𝐋𝐋𝐎𝐕𝐄𝐑</b> — <i>𝐒𝐲𝐧𝐜𝐢𝐧𝐠 𝐧𝐞𝐱𝐭 𝐥𝐢𝐯𝐞 𝐫𝐨𝐮𝐧𝐝...</i>"
+                                            ),
+                                            parse_mode="HTML",
+                                        ),
+                                        timeout=6,
+                                    )
+                                except Exception:
+                                    pass
+
+                    if (
+                        sess.get("active")
+                        and user_sessions.get(user_id) is sess
+                        and sess.get("current_pred") is None
+                        and sess["sent_count"] < target_rounds
+                        and next_period not in sess["posted"]
+                        and next_period not in sess["resolved"]
+                    ):
+                        pred = analyze_history(
+                            rows,
+                            next_period,
+                            sess["consec_losses"],
+                            sess.get("last_pred_side"),
                         )
-                    elif is_win:
-                        sess["wins"] += 1
-                        sess["consec_losses"] = 0
-                        asyncio.create_task(
-                            send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
+                        pred["created_at"] = time.monotonic()
+                        round_idx = sess["sent_count"] + 1
+                        ok = await send_prediction_card(
+                            app.bot, chat_id, mode, pred, round_idx, target_rounds
                         )
-                    else:
-                        sess["losses"] += 1
-                        sess["consec_losses"] += 1
-                        asyncio.create_task(
-                            send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
-                        )
-
-                    sess["last_pred_side"] = active_pred["betType"]
-                    sess["current_pred"] = None
-                    next_4digit_counter[mode] = (int(active_pred["period"]) + 1) % 10000
-                    await asyncio.sleep(0.3)
-
-                    if sess["sent_count"] >= target_rounds:
-                        sess["active"] = False
-                        await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
-                        await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
-                        return
-
-            if (
-                sess.get("active")
-                and sess.get("current_pred") is None
-                and sess["sent_count"] < target_rounds
-                and period_4d not in sess["posted"]
-                and period_4d not in sess["resolved"]
-            ):
-                pred = analyze_history(
-                    rows,
-                    period_4d,
-                    sess["consec_losses"],
-                    sess.get("last_pred_side"),
-                )
-                pred["sent_at"] = time.monotonic()
-                round_idx = sess["sent_count"] + 1
-                ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
-                if ok:
-                    sess["current_pred"] = pred
-                    sess["posted"].add(period_4d)
-                    if len(sess["posted"]) > 400:
-                        sess["posted"] = set(list(sess["posted"])[-200:])
-                    sess["sent_count"] += 1
+                        if ok:
+                            sess["current_pred"] = pred
+                            remember_period(sess["posted"], sess["posted_q"], next_period)
+                            sess["sent_count"] += 1
 
         except asyncio.CancelledError:
             break
         except Exception as e:
             logger.warning("Loop error for user %s: %s", user_id, e)
 
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(1.2)
 
 
-async def stop_user_session(app: Application, user_id: int, send_summary: bool = True):
+async def _stop_user_session_unlocked(app: Application, user_id: int, send_summary: bool = True):
     sess = user_sessions.get(user_id)
     if not sess:
         return
@@ -500,8 +624,9 @@ async def stop_user_session(app: Application, user_id: int, send_summary: bool =
     sess["current_pred"] = None
 
     task = sess.get("task")
-    if task and not task.done():
+    if task and not task.done() and task is not asyncio.current_task():
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         sess["task"] = None
 
     if was_active and send_summary:
@@ -510,30 +635,41 @@ async def stop_user_session(app: Application, user_id: int, send_summary: bool =
         await send_final_summary(app.bot, chat_id, sess, "𝐒𝐓𝐎𝐏𝐏𝐄𝐃")
 
 
+async def stop_user_session(app: Application, user_id: int, send_summary: bool = True):
+    async with get_user_lock(user_id):
+        await _stop_user_session_unlocked(app, user_id, send_summary=send_summary)
+
+
 async def launch_user_session(app: Application, user_id: int, chat_id: int, mode: str, rounds: int):
-    await stop_user_session(app, user_id, send_summary=False)
+    async with get_user_lock(user_id):
+        await _stop_user_session_unlocked(app, user_id, send_summary=False)
 
-    sess = {
-        "user_id": user_id,
-        "chat_id": chat_id,
-        "mode": mode,
-        "rounds": rounds,
-        "active": True,
-        "sent_count": 0,
-        "wins": 0,
-        "losses": 0,
-        "jackpots": 0,
-        "consec_losses": 0,
-        "last_pred_side": None,
-        "current_pred": None,
-        "posted": set(),
-        "resolved": set(),
-        "task": None,
-    }
-    user_sessions[user_id] = sess
+        token = uuid.uuid4().hex
+        sess = {
+            "token": token,
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "mode": mode,
+            "rounds": rounds,
+            "active": True,
+            "sent_count": 0,
+            "wins": 0,
+            "losses": 0,
+            "jackpots": 0,
+            "consec_losses": 0,
+            "last_pred_side": None,
+            "current_pred": None,
+            "posted": set(),
+            "posted_q": deque(maxlen=400),
+            "resolved": set(),
+            "resolved_q": deque(maxlen=400),
+            "task": None,
+        }
+        user_sessions[user_id] = sess
 
-    await send_intro_stickers(app.bot, chat_id)
-    sess["task"] = asyncio.create_task(user_prediction_loop(app, user_id))
+        await send_intro_stickers(app.bot, chat_id)
+        if sess.get("active") and user_sessions.get(user_id) is sess:
+            sess["task"] = asyncio.create_task(user_prediction_loop(app, user_id, token))
 
 
 # ==============================================================================
@@ -605,52 +741,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def cmd_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Set exact 4-digit period: /period 0779  or  /period 30S 0779"""
-    if not is_allowed_user(update) or not update.message:
-        return
-    args = context.args or []
-    if not args:
-        await update.message.reply_text(
-            "🔢 <b>𝐔𝐒𝐀𝐆𝐄 :</b> <code>/period 0779</code> ya <code>/period 30S 0779</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    mode = "1M"
-    raw_num = args[0]
-    if len(args) >= 2 and args[0].upper() in ("30S", "1M"):
-        mode = args[0].upper()
-        raw_num = args[1]
-
-    digits = re.sub(r"\D", "", raw_num)
-    if not digits:
-        await update.message.reply_text("❌ <b>𝐈𝐍𝐕𝐀𝐋𝐈𝐃 𝐍𝐔𝐌𝐁𝐄𝐑</b>", parse_mode="HTML")
-        return
-
-    val_4d = int(digits[-4:]) % 10000
-    next_4digit_counter[mode] = val_4d
-
-    uid = update.effective_user.id
-    sess = user_sessions.get(uid)
-    if sess and sess.get("active") and sess.get("mode") == mode:
-        sess["current_pred"] = None
-        sess["posted"].clear()
-
-    await update.message.reply_text(
-        f"✅ <b>{mode_title(mode)} 𝐒𝐄𝐓</b>\n"
-        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{val_4d:04d}</code>",
-        parse_mode="HTML",
-    )
-
-
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed_user(update) or not update.message:
         return
     text = (
         f"<b>{BOT_NAME}</b>\n\n"
-        f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code> · <code>{format_4d(next_4digit_counter['30S'])}</code>\n"
-        f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code> · <code>{format_4d(next_4digit_counter['1M'])}</code>"
+        f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
+        f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -699,8 +796,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "feed_status":
         text = (
             f"<b>{BOT_NAME}</b>\n\n"
-            f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code> · <code>{format_4d(next_4digit_counter['30S'])}</code>\n"
-            f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code> · <code>{format_4d(next_4digit_counter['1M'])}</code>"
+            f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
+            f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ 𝐁𝐀𝐂𝐊", callback_data="home_menu")]])
         await safe_edit(query, text, kb)
@@ -710,18 +807,76 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # SERVER + POLLING RUNNER
 # ==============================================================================
 async def health_handler(request):
-    return web.Response(text="OK - YT X PREDICT BOT Running")
+    active_count = sum(1 for s in user_sessions.values() if s.get("active"))
+    return web.json_response(
+        {
+            "status": "ok",
+            "bot": "YT X PREDICT BOT",
+            "active_sessions": active_count,
+            "feed_30s": api_status["30S"],
+            "feed_1m": api_status["1M"],
+        }
+    )
+
+
+def polling_error_callback(exc: Exception):
+    if isinstance(exc, Conflict):
+        logger.error(
+            "Telegram polling Conflict: another bot instance is using this BOT_TOKEN!"
+        )
+    elif isinstance(exc, (TimedOut, NetworkError)):
+        logger.warning("Telegram polling transient network error: %s", exc)
+    else:
+        logger.error("Telegram polling error: %s", exc)
+
+
+async def start_polling_with_retry(app: Application, stop_event: asyncio.Event):
+    delay = 2.0
+    while not stop_event.is_set():
+        try:
+            await app.bot.delete_webhook(drop_pending_updates=True)
+            await app.updater.start_polling(
+                poll_interval=0.4,
+                timeout=10,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=True,
+                error_callback=polling_error_callback,
+            )
+            logger.info("Telegram polling started successfully.")
+            return
+        except InvalidToken:
+            logger.critical("BOT_TOKEN is invalid! Check your BOT_TOKEN environment variable.")
+            stop_event.set()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Polling startup failed (%s). Retrying in %.1fs...", e, delay)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            delay = min(30.0, delay * 1.5)
 
 
 async def run_all():
-    global http_session
+    global http_session, cffi_session
+
+    fetch_locks.clear()
+    user_locks.clear()
+    for mode in WINGO_URLS:
+        fetch_locks[mode] = asyncio.Lock()
 
     connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300, family=socket.AF_INET)
     http_session = aiohttp.ClientSession(connector=connector)
+    if CffiAsyncSession is not None:
+        cffi_session = CffiAsyncSession(impersonate="chrome")
+        logger.info("Using curl_cffi Chrome TLS impersonation for WinGo API.")
 
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .concurrent_updates(True)
         .connect_timeout(8.0)
         .read_timeout(12.0)
         .write_timeout(12.0)
@@ -730,7 +885,6 @@ async def run_all():
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("period", cmd_period))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(error_handler)
@@ -745,37 +899,43 @@ async def run_all():
     await site.start()
     logger.info("HTTP health server listening on port %s", PORT)
 
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
     poller_task = asyncio.create_task(background_poller())
 
     await app.initialize()
     await app.start()
-    try:
-        await app.bot.delete_webhook(drop_pending_updates=True)
-        await app.updater.start_polling(
-            poll_interval=0.25,
-            timeout=10,
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-            error_callback=lambda exc: None,
-        )
-    except Exception as e:
-        logger.warning("Polling start note: %s", e)
+    await start_polling_with_retry(app, stop_event)
 
     try:
-        while True:
-            await asyncio.sleep(3600)
+        await stop_event.wait()
     finally:
         poller_task.cancel()
+        await asyncio.gather(poller_task, return_exceptions=True)
+
         for uid in list(user_sessions.keys()):
             await stop_user_session(app, uid, send_summary=False)
-        if app.updater.running:
+
+        if app.updater and app.updater.running:
             await app.updater.stop()
-        await app.stop()
+        if app.running:
+            await app.stop()
         await app.shutdown()
         await runner.cleanup()
+        if cffi_session is not None:
+            await cffi_session.close()
         if http_session and not http_session.closed:
             await http_session.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_all())
+    try:
+        asyncio.run(run_all())
+    except KeyboardInterrupt:
+        pass
