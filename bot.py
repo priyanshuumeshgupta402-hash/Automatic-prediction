@@ -201,7 +201,7 @@ def analyze_history(
 
 
 # ==============================================================================
-# LIVE API FETCHER
+# LIVE API FETCHER (HANDLES OCTET-STREAM & JSON BODIES)
 # ==============================================================================
 def extract_rows(data) -> list:
     if isinstance(data, list):
@@ -276,7 +276,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
 
                 history_cache[mode] = rows
                 history_updated_at[mode] = time.monotonic()
-                api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
+                api_status[mode] = f"LIVE OK (#{get_issue(rows[0])[-4:]})"
                 return rows
         except asyncio.CancelledError:
             raise
@@ -336,13 +336,13 @@ async def send_prediction_card(
     total_rounds: int,
 ) -> bool:
     side_icon = "🔴" if pred["betType"] == "BIG" else "🟢"
-    safe_period = html.escape(str(pred["period"]))
+    last4_period = html.escape(str(pred["period"])[-4:].zfill(4))
     text = (
         f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  <b>{BOT_NAME}</b>\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
         f"📌 <b>𝐌𝐎𝐃𝐄 :</b> <b>{mode_title(mode)}</b>\n"
-        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{safe_period}</code>\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{last4_period}</code>\n"
         f"🎯 <b>𝐑𝐎𝐔𝐍𝐃 :</b> <b>{round_num} / {total_rounds}</b>\n\n"
         f"{side_icon} <b>𝐏𝐑𝐄𝐃𝐈𝐂𝐓𝐈𝐎𝐍 :</b> <b>{pred['betType']}</b>\n"
         f"🎲 <b>𝐍𝐔𝐌𝐁𝐄𝐑𝐒 :</b> <b>{pred['n1']} , {pred['n2']}</b>"
