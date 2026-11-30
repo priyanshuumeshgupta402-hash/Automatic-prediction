@@ -81,6 +81,12 @@ WINGO_URLS = {
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
 ROUND_WAIT_LIMIT = {"30S": 75.0, "1M": 140.0}
+PROXY_URL = (
+    os.getenv("PROXY_URL", "").strip()
+    or os.getenv("HTTPS_PROXY", "").strip()
+    or os.getenv("HTTP_PROXY", "").strip()
+    or None
+)
 
 STICKERS = {
     "section_start": "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
@@ -301,41 +307,53 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
 
         ts = int(datetime.now().timestamp() * 1000)
         sep = "&" if "?" in base_url else "?"
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            ),
+        url = f"{base_url}{sep}t={ts}"
+        cffi_headers = {
             "Accept": "application/json, text/plain, */*",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
             "Referer": "https://draw.ar-lottery01.com/",
             "Origin": "https://draw.ar-lottery01.com",
         }
-        url = f"{base_url}{sep}t={ts}"
+        aio_headers = {
+            **cffi_headers,
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+        }
         raw_text: str | None = None
-        last_status: int | None = None
 
         try:
-            # Prefer curl_cffi Chrome TLS impersonation when available (avoids Cloudflare 403)
+            # Prefer curl_cffi Chrome TLS impersonation without overriding User-Agent
             if cffi_session is not None:
-                cffi_resp = await cffi_session.get(url, headers=headers, timeout=8)
-                last_status = cffi_resp.status_code
-                if last_status == 200:
-                    raw_text = cffi_resp.text
+                try:
+                    cffi_resp = await cffi_session.get(
+                        url,
+                        headers=cffi_headers,
+                        proxy=PROXY_URL,
+                        timeout=8,
+                    )
+                    if cffi_resp.status_code == 200:
+                        raw_text = cffi_resp.text
+                    else:
+                        api_status[mode] = f"HTTP {cffi_resp.status_code}"
+                except Exception as ce:
+                    logger.debug("curl_cffi fetch error for %s: %s", mode, ce)
+
             if raw_text is None:
                 async with http_session.get(
                     url,
-                    headers=headers,
+                    headers=aio_headers,
+                    proxy=PROXY_URL,
                     timeout=aiohttp.ClientTimeout(total=8, connect=4),
                 ) as resp:
-                    last_status = resp.status
                     if resp.status != 200:
-                        api_status[mode] = (
-                            f"HTTP {resp.status} (install curl-cffi for Cloudflare bypass)"
-                            if resp.status == 403 and cffi_session is None
-                            else f"HTTP {resp.status}"
-                        )
+                        if resp.status == 403:
+                            hint = " (Cloudflare/IP block — set PROXY_URL or relay URL)"
+                        else:
+                            hint = ""
+                        api_status[mode] = f"HTTP {resp.status}{hint}"
                         return cached2
                     raw_text = await resp.text(encoding="utf-8", errors="ignore")
 
@@ -357,7 +375,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            api_status[mode] = type(e).__name__
+            api_status[mode] = f"{type(e).__name__}: {e}"
             return cached2
 
 
@@ -495,117 +513,148 @@ async def user_prediction_loop(app: Application, user_id: int, session_token: st
     mode = sess["mode"]
     target_rounds = sess["rounds"]
     max_wait = ROUND_WAIT_LIMIT.get(mode, 120.0)
+    empty_attempts = 0
+    warned_feed = False
 
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.2)
 
     while sess.get("active") and user_sessions.get(user_id) is sess:
         try:
-            rows = await fetch_mode_history(mode, max_age=1.5)
-            if rows:
-                latest_issue = get_issue(rows[0])
-                if latest_issue.isdigit():
-                    latest_int = int(latest_issue)
-                    next_period = str(latest_int + 1)
+            rows = await fetch_mode_history(mode, max_age=1.5 if empty_attempts == 0 else 0.0)
+            if not rows:
+                empty_attempts += 1
+                if empty_attempts >= 3 and not warned_feed:
+                    warned_feed = True
+                    status_msg = api_status.get(mode, "No response")
+                    logger.warning("Feed unavailable for user %s (%s): %s", user_id, mode, status_msg)
+                    try:
+                        await asyncio.wait_for(
+                            app.bot.send_message(
+                                chat_id=chat_id,
+                                text=(
+                                    f"⚠️ <b>𝐋𝐈𝐕𝐄 𝐅𝐄𝐄𝐃 𝐄𝐑𝐑𝐎𝐑 ({mode})</b>\n"
+                                    f"<code>{status_msg}</code>\n\n"
+                                    f"💡 <i>Agar Render par <b>HTTP 403</b> aa raha hai, to "
+                                    f"<b>draw.ar-lottery01.com</b> cloud IP ko block kar raha hai. "
+                                    f"Render Env mein <code>PROXY_URL</code> ya relay "
+                                    f"<code>WINGO_30S_URL</code> / <code>WINGO_1M_URL</code> set karein.</i>"
+                                ),
+                                parse_mode="HTML",
+                                reply_markup=build_stop_kb(),
+                            ),
+                            timeout=8,
+                        )
+                    except Exception:
+                        pass
+                await asyncio.sleep(2.5)
+                continue
 
-                    active_pred = sess.get("current_pred")
-                    if active_pred:
-                        pred_period = active_pred["period"]
-                        pred_int = int(pred_period)
-                        hit = next((x for x in rows if get_issue(x) == pred_period), None)
-                        num = get_num(hit) if hit else None
+            empty_attempts = 0
+            warned_feed = False
+            latest_issue = get_issue(rows[0])
+            if latest_issue.isdigit():
+                latest_int = int(latest_issue)
+                next_period = str(latest_int + 1)
 
-                        if hit and num is not None and pred_period not in sess["resolved"]:
-                            remember_period(sess["resolved"], sess["resolved_q"], pred_period)
+                active_pred = sess.get("current_pred")
+                if active_pred:
+                    pred_period = active_pred["period"]
+                    pred_int = int(pred_period)
+                    hit = next((x for x in rows if get_issue(x) == pred_period), None)
+                    num = get_num(hit) if hit else None
 
-                            actual_side = "BIG" if num >= 5 else "SMALL"
-                            is_jp = num == active_pred["n1"] or num == active_pred["n2"]
-                            is_win = active_pred["betType"] == actual_side
+                    if hit and num is not None and pred_period not in sess["resolved"]:
+                        remember_period(sess["resolved"], sess["resolved_q"], pred_period)
 
-                            if is_jp:
-                                sess["jackpots"] += 1
-                                sess["wins"] += 1
-                                sess["consec_losses"] = 0
-                                await send_sticker_safe(
-                                    app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>"
-                                )
-                            elif is_win:
-                                sess["wins"] += 1
-                                sess["consec_losses"] = 0
-                                await send_sticker_safe(
-                                    app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>"
-                                )
-                            else:
-                                sess["losses"] += 1
-                                sess["consec_losses"] += 1
-                                await send_sticker_safe(
-                                    app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>"
-                                )
+                        actual_side = "BIG" if num >= 5 else "SMALL"
+                        is_jp = num == active_pred["n1"] or num == active_pred["n2"]
+                        is_win = active_pred["betType"] == actual_side
 
-                            sess["last_pred_side"] = active_pred["betType"]
-                            sess["current_pred"] = None
-                            await asyncio.sleep(0.35)
-
-                            if sess["sent_count"] >= target_rounds:
-                                sess["active"] = False
-                                await send_sticker_safe(
-                                    app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>"
-                                )
-                                await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
-                                return
+                        if is_jp:
+                            sess["jackpots"] += 1
+                            sess["wins"] += 1
+                            sess["consec_losses"] = 0
+                            await send_sticker_safe(
+                                app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>"
+                            )
+                        elif is_win:
+                            sess["wins"] += 1
+                            sess["consec_losses"] = 0
+                            await send_sticker_safe(
+                                app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>"
+                            )
                         else:
-                            # Guard against missed draws or midnight day rollover freezing the session
-                            elapsed = time.monotonic() - active_pred.get("created_at", 0.0)
-                            passed_without_hit = latest_int > pred_int
-                            timed_out = elapsed > max_wait
-                            if passed_without_hit or timed_out:
-                                logger.info(
-                                    "Expiring unresolved period %s for user %s (latest=%s, elapsed=%.1fs)",
-                                    pred_period,
-                                    user_id,
-                                    latest_issue,
-                                    elapsed,
-                                )
-                                remember_period(sess["resolved"], sess["resolved_q"], pred_period)
-                                sess["current_pred"] = None
-                                sess["sent_count"] = max(0, sess["sent_count"] - 1)
-                                try:
-                                    await asyncio.wait_for(
-                                        app.bot.send_message(
-                                            chat_id=chat_id,
-                                            text=(
-                                                f"⏭ <b>𝐏𝐄𝐑𝐈𝐎𝐃</b> <code>{pred_period}</code> "
-                                                f"<b>𝐒𝐊𝐈𝐏𝐏𝐄𝐃 / 𝐑𝐎𝐋𝐋𝐎𝐕𝐄𝐑</b> — <i>𝐒𝐲𝐧𝐜𝐢𝐧𝐠 𝐧𝐞𝐱𝐭 𝐥𝐢𝐯𝐞 𝐫𝐨𝐮𝐧𝐝...</i>"
-                                            ),
-                                            parse_mode="HTML",
-                                        ),
-                                        timeout=6,
-                                    )
-                                except Exception:
-                                    pass
+                            sess["losses"] += 1
+                            sess["consec_losses"] += 1
+                            await send_sticker_safe(
+                                app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>"
+                            )
 
-                    if (
-                        sess.get("active")
-                        and user_sessions.get(user_id) is sess
-                        and sess.get("current_pred") is None
-                        and sess["sent_count"] < target_rounds
-                        and next_period not in sess["posted"]
-                        and next_period not in sess["resolved"]
-                    ):
-                        pred = analyze_history(
-                            rows,
-                            next_period,
-                            sess["consec_losses"],
-                            sess.get("last_pred_side"),
-                        )
-                        pred["created_at"] = time.monotonic()
-                        round_idx = sess["sent_count"] + 1
-                        ok = await send_prediction_card(
-                            app.bot, chat_id, mode, pred, round_idx, target_rounds
-                        )
-                        if ok:
-                            sess["current_pred"] = pred
-                            remember_period(sess["posted"], sess["posted_q"], next_period)
-                            sess["sent_count"] += 1
+                        sess["last_pred_side"] = active_pred["betType"]
+                        sess["current_pred"] = None
+                        await asyncio.sleep(0.35)
+
+                        if sess["sent_count"] >= target_rounds:
+                            sess["active"] = False
+                            await send_sticker_safe(
+                                app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>"
+                            )
+                            await send_final_summary(app.bot, chat_id, sess, "𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃")
+                            return
+                    else:
+                        # Guard against missed draws or midnight day rollover freezing the session
+                        elapsed = time.monotonic() - active_pred.get("created_at", 0.0)
+                        passed_without_hit = latest_int > pred_int
+                        timed_out = elapsed > max_wait
+                        if passed_without_hit or timed_out:
+                            logger.info(
+                                "Expiring unresolved period %s for user %s (latest=%s, elapsed=%.1fs)",
+                                pred_period,
+                                user_id,
+                                latest_issue,
+                                elapsed,
+                            )
+                            remember_period(sess["resolved"], sess["resolved_q"], pred_period)
+                            sess["current_pred"] = None
+                            sess["sent_count"] = max(0, sess["sent_count"] - 1)
+                            try:
+                                await asyncio.wait_for(
+                                    app.bot.send_message(
+                                        chat_id=chat_id,
+                                        text=(
+                                            f"⏭ <b>𝐏𝐄𝐑𝐈𝐎𝐃</b> <code>{pred_period}</code> "
+                                            f"<b>𝐒𝐊𝐈𝐏𝐏𝐄𝐃 / 𝐑𝐎𝐋𝐋𝐎𝐕𝐄𝐑</b> — <i>𝐒𝐲𝐧𝐜𝐢𝐧𝐠 𝐧𝐞𝐱𝐭 𝐥𝐢𝐯𝐞 𝐫𝐨𝐮𝐧𝐝...</i>"
+                                        ),
+                                        parse_mode="HTML",
+                                    ),
+                                    timeout=6,
+                                )
+                            except Exception:
+                                pass
+
+                if (
+                    sess.get("active")
+                    and user_sessions.get(user_id) is sess
+                    and sess.get("current_pred") is None
+                    and sess["sent_count"] < target_rounds
+                    and next_period not in sess["posted"]
+                    and next_period not in sess["resolved"]
+                ):
+                    pred = analyze_history(
+                        rows,
+                        next_period,
+                        sess["consec_losses"],
+                        sess.get("last_pred_side"),
+                    )
+                    pred["created_at"] = time.monotonic()
+                    round_idx = sess["sent_count"] + 1
+                    ok = await send_prediction_card(
+                        app.bot, chat_id, mode, pred, round_idx, target_rounds
+                    )
+                    if ok:
+                        sess["current_pred"] = pred
+                        remember_period(sess["posted"], sess["posted_q"], next_period)
+                        sess["sent_count"] += 1
 
         except asyncio.CancelledError:
             break
