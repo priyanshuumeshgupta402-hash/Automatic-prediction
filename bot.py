@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import math
 import os
@@ -10,23 +9,13 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    KeyboardButtonRequestChat,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
-    Update,
-)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
-    MessageHandler,
-    filters,
 )
 
 # ==============================================================================
@@ -34,22 +23,26 @@ from telegram.ext import (
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is missing. Set it in your host settings.")
+    raise RuntimeError("BOT_TOKEN environment variable is missing.")
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8544733983"))
+RESTRICT_TO_ADMIN = os.getenv("RESTRICT_TO_ADMIN", "false").strip().lower() in ("1", "true", "yes")
 PORT = int(os.getenv("PORT", "10000"))
 
-API_URL = os.getenv(
-    "API_URL",
-    "automatic-prediction1.nanna77216.workers.dev",
-).strip()
+WINGO_URLS = {
+    "30S": os.getenv(
+        "WINGO_30S_URL",
+        "https://draw.ar-lottery01.com/WinGo/WinGo_30S/GetHistoryIssuePage.json",
+    ).strip(),
+    "1M": os.getenv(
+        "WINGO_1M_URL",
+        "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json",
+    ).strip(),
+}
+
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
-
-DATA_FILE = "channels_data.json"
 IST = ZoneInfo("Asia/Kolkata")
-
-CHANNEL_PICK_REQUEST_ID = 1001
 
 STICKERS = {
     "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
@@ -67,83 +60,32 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
-logger = logging.getLogger("IgnisBot")
-
-channels_db: dict[str, dict] = {}
-runtime_state: dict[str, dict] = {}
-admin_ui_state = {
-    "awaiting_channel": False,
-}
+logger = logging.getLogger("IgnisDM")
 
 http_session: aiohttp.ClientSession | None = None
-latest_history_cache: list = []
-last_history_updated_at: float = 0.0
-fetch_inflight: asyncio.Lock = asyncio.Lock()
-last_api_error = "API has not been checked yet"
+history_cache: dict[str, list] = {"30S": [], "1M": []}
+history_updated_at: dict[str, float] = {"30S": 0.0, "1M": 0.0}
+api_status: dict[str, str] = {"30S": "Not checked", "1M": "Not checked"}
+fetch_locks: dict[str, asyncio.Lock] = {"30S": asyncio.Lock(), "1M": asyncio.Lock()}
+
+# user_id -> session dict
+user_sessions: dict[int, dict] = {}
 
 
-def load_channels():
-    global channels_db
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                channels_db = json.load(f)
-        except Exception as e:
-            logger.error(f"Failed to load {DATA_FILE}: {e}")
-            channels_db = {}
-    for k in channels_db:
-        channels_db[k]["running"] = False
-        ensure_runtime(k)
-
-
-def save_channels():
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(channels_db, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        logger.error(f"Failed to save {DATA_FILE}: {e}")
-
-
-def ensure_runtime(ch_key: str):
-    if ch_key not in runtime_state:
-        runtime_state[ch_key] = {
-            "active_pred": None,
-            "resolved_periods": set(),
-            "posted_periods": set(),
-            "wins": 0,
-            "losses": 0,
-            "jackpots": 0,
-            "streak": 0,
-            "consec_losses": 0,
-            "total_sent": 0,
-            "triggered_slots": set(),
-            "task": None,
-        }
-
-
-def is_admin(update: Update) -> bool:
+def is_allowed_user(update: Update) -> bool:
     user = update.effective_user
-    return bool(user and user.id == ADMIN_ID)
+    if not user:
+        return False
+    if RESTRICT_TO_ADMIN:
+        return user.id == ADMIN_ID
+    return True
 
 
-def build_channel_picker_kb() -> ReplyKeyboardMarkup:
-    btn = KeyboardButton(
-        text="📢 Choose Telegram Channel",
-        request_chat=KeyboardButtonRequestChat(
-            request_id=CHANNEL_PICK_REQUEST_ID,
-            chat_is_channel=True,
-            request_title=True,
-            request_username=True,
-        ),
-    )
-    return ReplyKeyboardMarkup(
-        [[btn], [KeyboardButton("❌ Cancel Selection")]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
+def mode_title(mode: str) -> str:
+    return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
-async def safe_edit_message(query, text: str, reply_markup=None):
+async def safe_edit(query, text: str, reply_markup=None):
     try:
         await query.edit_message_text(
             text=text,
@@ -163,13 +105,13 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(err, BadRequest) and "message is not modified" in str(err).lower():
         return
     if isinstance(err, (TimedOut, NetworkError)):
-        logger.warning("Transient Telegram network issue: %s", err)
+        logger.warning("Transient network issue: %s", err)
         return
-    logger.error("Unhandled Telegram error: %s", err)
+    logger.error("Unhandled bot error: %s", err)
 
 
 # ==============================================================================
-# IGNIS ULTRA-PRECISION ENGINE V2
+# PREDICTION ENGINE
 # ==============================================================================
 def compute_optimized_numbers(history: list[int], bet_type: str, period: str, jackpot_mode: bool = False) -> dict:
     primary_pool = [5, 6, 7, 8, 9] if bet_type == "BIG" else [0, 1, 2, 3, 4]
@@ -181,9 +123,10 @@ def compute_optimized_numbers(history: list[int], bet_type: str, period: str, ja
         period_tail = 5
 
     if not history:
-        n1 = primary_pool[period_tail % len(primary_pool)]
-        n2 = secondary_pool[(period_tail + 2) % len(secondary_pool)]
-        return {"n1": n1, "n2": n2}
+        return {
+            "n1": primary_pool[period_tail % len(primary_pool)],
+            "n2": secondary_pool[(period_tail + 2) % len(secondary_pool)],
+        }
 
     recent_freq: dict[int, int] = {}
     mid_freq: dict[int, int] = {}
@@ -192,82 +135,43 @@ def compute_optimized_numbers(history: list[int], bet_type: str, period: str, ja
     for n in history[:50]:
         mid_freq[n] = mid_freq.get(n, 0) + 1
 
-    last_seen_map: dict[int, int] = {}
+    last_seen: dict[int, int] = {}
     for idx, n in enumerate(history):
-        if n not in last_seen_map:
-            last_seen_map[n] = idx
+        if n not in last_seen:
+            last_seen[n] = idx
 
-    recent_even_count = sum(1 for n in history[:8] if n % 2 == 0)
-    prefer_odd_for_balance = recent_even_count >= 5
+    recent_even = sum(1 for n in history[:8] if n % 2 == 0)
+    prefer_odd = recent_even >= 5
 
-    def score_candidate(n: int, is_primary: bool) -> float:
-        score = 0.0
-        r_freq = recent_freq.get(n, 0)
-        m_freq = mid_freq.get(n, 0)
-        gap = last_seen_map.get(n, 25)
-
-        score += r_freq * 7 + m_freq * 2.5
-
+    def score_num(n: int, is_primary: bool) -> float:
+        score = recent_freq.get(n, 0) * 7.0 + mid_freq.get(n, 0) * 2.5
+        gap = last_seen.get(n, 25)
         if jackpot_mode:
-            score += 24 if gap >= 6 else gap * 2
+            score += 24.0 if gap >= 6 else gap * 2.0
         else:
             if 2 <= gap <= 8:
-                score += 22
+                score += 22.0
             elif gap == 1:
-                score += 8
+                score += 8.0
             else:
-                score += 12
-
+                score += 12.0
         if not is_primary:
             is_odd = (n % 2) != 0
-            if (prefer_odd_for_balance and is_odd) or (not prefer_odd_for_balance and not is_odd):
-                score += 6
-
+            if (prefer_odd and is_odd) or (not prefer_odd and not is_odd):
+                score += 6.0
         score += ((n + period_tail) % 5) * 0.4
         return score
 
-    primary_ranked = sorted(primary_pool, key=lambda num: score_candidate(num, True), reverse=True)
-    secondary_ranked = sorted(secondary_pool, key=lambda num: score_candidate(num, False), reverse=True)
-
-    n1 = primary_ranked[0]
-    n2 = secondary_ranked[0]
-    if n1 == n2 and len(secondary_ranked) > 1:
-        n2 = secondary_ranked[1]
-
+    p_sorted = sorted(primary_pool, key=lambda x: score_num(x, True), reverse=True)
+    s_sorted = sorted(secondary_pool, key=lambda x: score_num(x, False), reverse=True)
+    n1 = p_sorted[0]
+    n2 = s_sorted[0]
+    if n1 == n2 and len(s_sorted) > 1:
+        n2 = s_sorted[1]
     return {"n1": n1, "n2": n2}
 
 
-def make_pred_result(
-    period: str,
-    bet_type: str,
-    nums: dict,
-    confidence: int,
-    label: str,
-    note: str = "",
-    streak: int = 0,
-    jackpot: bool = False,
-) -> dict:
-    n1 = nums.get("n1", 5)
-    n2 = nums.get("n2", 2)
-    return {
-        "period": period,
-        "betType": bet_type,
-        "n1": n1 if isinstance(n1, int) else 5,
-        "n2": n2 if isinstance(n2, int) else 2,
-        "confidence": int(round(confidence)),
-        "label": label,
-        "note": note,
-        "streak": streak,
-        "jackpotMode": bool(jackpot),
-    }
-
-
-def ultra_precision_analyze(
-    raw_list: list,
-    next_period: str,
-    consecutive_losses: int,
-    win_streak: int,
-) -> dict:
+def analyze_history(raw_list: list, next_period: str, consec_losses: int, win_streak: int) -> dict:
     history: list[int] = []
     for item in raw_list[:MAX_ROWS]:
         raw_num = item.get("number") if item.get("number") is not None else item.get("openNumber")
@@ -279,108 +183,62 @@ def ultra_precision_analyze(
             continue
 
     types = ["BIG" if n >= 5 else "SMALL" for n in history]
-
     if len(types) < 4:
-        fallback_side = "BIG" if (types and types[0] == "SMALL") else "SMALL"
-        return make_pred_result(
-            next_period,
-            fallback_side,
-            compute_optimized_numbers(history, fallback_side, next_period, False),
-            90,
-            "⚡ CALIBRATING STREAM — " + fallback_side,
-            note="INITIALIZING MULTI-SIGNAL MATRIX",
-            streak=len(types),
-        )
+        side = "BIG" if (types and types[0] == "SMALL") else "SMALL"
+        nums = compute_optimized_numbers(history, side, next_period, False)
+        return {"period": next_period, "betType": side, "n1": nums["n1"], "n2": nums["n2"]}
 
     last, prev1, prev2, prev3 = types[0], types[1], types[2], types[3]
-
-    current_streak = 1
+    streak = 1
     for t in types[1:]:
         if t == last:
-            current_streak += 1
+            streak += 1
         else:
             break
 
-    big_weight = 0.0
-    small_weight = 0.0
+    big_w = 0.0
+    small_w = 0.0
     for idx, t in enumerate(types[:18]):
-        w = math.pow(0.86, idx) * 10
+        w = math.pow(0.86, idx) * 10.0
         if t == "BIG":
-            big_weight += w
+            big_w += w
         else:
-            small_weight += w
+            small_w += w
 
-    side_scores = {"BIG": big_weight, "SMALL": small_weight}
-    pattern_tag = "WEIGHTED MOMENTUM"
-    pattern_boost = 0
+    scores = {"BIG": big_w, "SMALL": small_w}
+    is_alt_3 = (last != prev1) and (prev1 != prev2)
+    is_alt_4 = is_alt_3 and (prev2 != prev3)
 
-    is_alternating_3 = (last != prev1) and (prev1 != prev2)
-    is_alternating_4 = is_alternating_3 and (prev2 != prev3)
-
-    if current_streak >= 5:
+    if streak >= 5:
         opp = "SMALL" if last == "BIG" else "BIG"
-        side_scores[opp] += 6.5
-        side_scores[last] += 3.0
-        pattern_tag = "EXTENDED STREAK REVERSION"
-        pattern_boost = 3
-    elif current_streak >= 3:
-        side_scores[last] += 8.5
-        pattern_tag = "STREAK CONTINUITY"
-        pattern_boost = 4
-    elif is_alternating_4:
-        next_alt = "SMALL" if last == "BIG" else "BIG"
-        side_scores[next_alt] += 9.0
-        pattern_tag = "ALTERNATING RHYTHM"
-        pattern_boost = 4
-    elif is_alternating_3:
-        next_alt = "SMALL" if last == "BIG" else "BIG"
-        side_scores[next_alt] += 5.5
-        pattern_tag = "ZIG-ZAG SHIFT"
-        pattern_boost = 2
+        scores[opp] += 6.5
+        scores[last] += 3.0
+    elif streak >= 3:
+        scores[last] += 8.5
+    elif is_alt_4:
+        nxt = "SMALL" if last == "BIG" else "BIG"
+        scores[nxt] += 9.0
+    elif is_alt_3:
+        nxt = "SMALL" if last == "BIG" else "BIG"
+        scores[nxt] += 5.5
     else:
-        side_scores[last] += 4.0
-        pattern_tag = "HARMONIC FLOW"
-        pattern_boost = 2
+        scores[last] += 4.0
 
-    predicted_side = "BIG" if side_scores["BIG"] >= side_scores["SMALL"] else "SMALL"
-    label = "🔥 ULTRA PRECISION — " + predicted_side
+    side = "BIG" if scores["BIG"] >= scores["SMALL"] else "SMALL"
+    if consec_losses == 1:
+        side = "BIG" if sum(1 for t in types[:6] if t == "BIG") >= 3 else "SMALL"
+    elif consec_losses >= 2:
+        side = "BIG" if sum(1 for t in types[:8] if t == "BIG") >= 4 else "SMALL"
 
-    if consecutive_losses == 1:
-        recent_big = sum(1 for t in types[:6] if t == "BIG")
-        predicted_side = "BIG" if recent_big >= 3 else "SMALL"
-        pattern_boost += 3
-        label = "⚡ RECOVERY SHIELD [L1] — " + predicted_side
-    elif consecutive_losses >= 2:
-        recent_big = sum(1 for t in types[:8] if t == "BIG")
-        predicted_side = "BIG" if recent_big >= 4 else "SMALL"
-        pattern_boost += 4
-        label = "🛡️ DEEP SHIELD [L2+] — " + predicted_side
-
-    jackpot_mode = (win_streak >= 2 and consecutive_losses == 0)
-    if jackpot_mode:
-        label = "🔥 STREAK MULTIPLIER — " + predicted_side
-
-    total_score = max(1.0, side_scores["BIG"] + side_scores["SMALL"])
-    margin_ratio = abs(side_scores["BIG"] - side_scores["SMALL"]) / total_score
-    raw_confidence = 88 + min(8.0, margin_ratio * 24) + pattern_boost
-    confidence = max(88, min(98, round(raw_confidence)))
-
-    nums = compute_optimized_numbers(history, predicted_side, next_period, jackpot_mode)
-    note = f"{pattern_tag} · {confidence}% INDEX"
-
-    return make_pred_result(
-        next_period,
-        predicted_side,
-        nums,
-        confidence,
-        label,
-        note=note,
-        streak=current_streak,
-        jackpot=jackpot_mode,
-    )
+    jackpot_mode = (win_streak >= 2 and consec_losses == 0)
+    nums = compute_optimized_numbers(history, side, next_period, jackpot_mode)
+    return {"period": next_period, "betType": side, "n1": nums["n1"], "n2": nums["n2"]}
 
 
-def extract_history_list(data: dict) -> list:
+# ==============================================================================
+# DATA FETCHER
+# ==============================================================================
+def extract_rows(data: dict) -> list:
     if not isinstance(data, dict):
         return []
     inner = data.get("data")
@@ -393,7 +251,7 @@ def extract_history_list(data: dict) -> list:
     return []
 
 
-def get_issue_str(item: dict) -> str:
+def get_issue(item: dict) -> str:
     for k in ("issueNumber", "issue", "period"):
         v = item.get(k)
         if v is not None and str(v).strip().isdigit():
@@ -401,7 +259,7 @@ def get_issue_str(item: dict) -> str:
     return ""
 
 
-def get_number_int(item: dict):
+def get_num(item: dict):
     for k in ("number", "openNumber"):
         v = item.get(k)
         if v is not None:
@@ -414,671 +272,437 @@ def get_number_int(item: dict):
     return None
 
 
-# ==============================================================================
-# SINGLE-FLIGHT API POLLER + SENDER
-# ==============================================================================
-async def _do_fetch_history() -> list:
-    global last_api_error, latest_history_cache, last_history_updated_at
-    if http_session is None or http_session.closed:
-        last_api_error = "HTTP session is not initialized"
-        return latest_history_cache
-
-    ts = int(datetime.now().timestamp() * 1000)
-    sep = "&" if "?" in API_URL else "?"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-        "Referer": "https://draw.ar-lottery01.com/",
-        "Origin": "https://draw.ar-lottery01.com",
-    }
-    try:
-        async with http_session.get(
-            f"{API_URL}{sep}t={ts}",
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=8, connect=4),
-        ) as resp:
-            if resp.status != 200:
-                last_api_error = f"HTTP {resp.status}"
-                return latest_history_cache
-
-            data = await resp.json(content_type=None)
-            lst = extract_history_list(data)
-            valid = [
-                item for item in lst
-                if isinstance(item, dict) and get_issue_str(item) and get_number_int(item) is not None
-            ]
-            if not valid:
-                last_api_error = "Empty draw rows"
-                return latest_history_cache
-
-            latest_history_cache = valid
-            last_history_updated_at = time.monotonic()
-            last_api_error = f"OK — {len(valid)} rows; issue {get_issue_str(valid[0])}"
-            return valid
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        last_api_error = f"{type(e).__name__}"
-        return latest_history_cache
-
-
-async def get_history_singleflight(max_age: float = 1.5) -> list:
+async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
     now = time.monotonic()
-    if latest_history_cache and (now - last_history_updated_at) <= max_age:
-        return latest_history_cache
-    if fetch_inflight.locked():
-        return latest_history_cache
-    async with fetch_inflight:
-        now_after = time.monotonic()
-        if latest_history_cache and (now_after - last_history_updated_at) <= max_age:
-            return latest_history_cache
-        return await _do_fetch_history()
+    cached = history_cache.get(mode, [])
+    if cached and (now - history_updated_at.get(mode, 0.0)) <= max_age:
+        return cached
+
+    lock = fetch_locks[mode]
+    if lock.locked():
+        return cached
+
+    async with lock:
+        now2 = time.monotonic()
+        cached2 = history_cache.get(mode, [])
+        if cached2 and (now2 - history_updated_at.get(mode, 0.0)) <= max_age:
+            return cached2
+
+        if http_session is None or http_session.closed:
+            api_status[mode] = "HTTP session unavailable"
+            return cached2
+
+        base_url = WINGO_URLS.get(mode, "")
+        ts = int(datetime.now().timestamp() * 1000)
+        sep = "&" if "?" in base_url else "?"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Cache-Control": "no-cache",
+            "Referer": "https://draw.ar-lottery01.com/",
+            "Origin": "https://draw.ar-lottery01.com",
+        }
+        try:
+            async with http_session.get(
+                f"{base_url}{sep}t={ts}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=8, connect=4),
+            ) as resp:
+                if resp.status != 200:
+                    api_status[mode] = f"HTTP {resp.status}"
+                    return cached2
+
+                data = await resp.json(content_type=None)
+                rows = [
+                    x for x in extract_rows(data)
+                    if isinstance(x, dict) and get_issue(x) and get_num(x) is not None
+                ]
+                if not rows:
+                    api_status[mode] = "Empty draw list"
+                    return cached2
+
+                history_cache[mode] = rows
+                history_updated_at[mode] = time.monotonic()
+                api_status[mode] = f"OK ({len(rows)} rows · #{get_issue(rows[0])[-4:]})"
+                return rows
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            api_status[mode] = type(e).__name__
+            return cached2
 
 
-async def shared_api_poller():
-    backoff = POLL_INTERVAL
+async def background_poller():
     while True:
         try:
-            prev_updated = last_history_updated_at
-            await get_history_singleflight(max_age=0.0)
-            if last_history_updated_at > prev_updated:
-                backoff = POLL_INTERVAL
-            else:
-                backoff = min(6.0, backoff * 1.4)
+            await fetch_mode_history("30S", max_age=0.0)
+            await fetch_mode_history("1M", max_age=0.0)
         except asyncio.CancelledError:
             break
         except Exception:
-            backoff = min(6.0, backoff * 1.4)
-        await asyncio.sleep(backoff)
+            pass
+        await asyncio.sleep(POLL_INTERVAL)
 
 
-async def send_sticker(bot, chat_id, key: str, fallback_text: str | None = None) -> bool:
+# ==============================================================================
+# TELEGRAM SENDER & SESSION RUNNER
+# ==============================================================================
+async def send_sticker_safe(bot, chat_id: int, key: str, fallback: str):
     fid = STICKERS.get(key)
     if fid:
         try:
-            await asyncio.wait_for(
-                bot.send_sticker(chat_id=chat_id, sticker=fid), timeout=6
-            )
-            return True
+            await asyncio.wait_for(bot.send_sticker(chat_id=chat_id, sticker=fid), timeout=6)
+            return
         except Exception as e:
-            logger.warning("Sticker skipped (%s) -> %s: %s", key, chat_id, e)
-    if fallback_text:
-        try:
-            await asyncio.wait_for(
-                bot.send_message(chat_id=chat_id, text=fallback_text, parse_mode="HTML"),
-                timeout=6,
-            )
-            return True
-        except Exception as e:
-            logger.warning("Fallback text error (%s) -> %s: %s", key, chat_id, e)
-    return False
+            logger.warning("Sticker %s failed -> %s: %s", key, chat_id, e)
+    try:
+        await asyncio.wait_for(bot.send_message(chat_id=chat_id, text=fallback, parse_mode="HTML"), timeout=6)
+    except Exception:
+        pass
 
 
-async def send_session_intro_stickers(bot, chat_id):
-    """Send Section Start sticker first, followed once by Level Maintain sticker."""
-    await send_sticker(bot, chat_id, "section_start", "🚀 <b>SESSION STARTED</b>")
+async def send_intro_stickers(bot, chat_id: int):
+    await send_sticker_safe(bot, chat_id, "section_start", "🚀 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐒𝐓𝐀𝐑𝐓𝐄𝐃</b>")
     await asyncio.sleep(0.25)
-    await send_sticker(bot, chat_id, "level_maintain", "📊 <b>LEVEL MAINTAIN</b>")
+    await send_sticker_safe(bot, chat_id, "level_maintain", "📊 <b>𝐋𝐄𝐕𝐄𝐋 𝐌𝐀𝐈𝐍𝐓𝐀𝐈𝐍</b>")
 
 
-async def post_prediction(bot, chat_id, pred: dict) -> bool:
+def build_stop_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏹ 𝐒𝐓𝐎𝐏 𝐒𝐄𝐒𝐒𝐈𝐎𝐍", callback_data="sess_stop")],
+        [InlineKeyboardButton("🏠 𝐌𝐀𝐈𝐍 𝐌𝐄𝐍𝐔", callback_data="home_menu")],
+    ])
+
+
+async def send_prediction_card(bot, chat_id: int, mode: str, pred: dict, round_num: int, total_rounds: int) -> bool:
     short_p = pred["period"][-4:]
+    side_icon = "🔴" if pred["betType"] == "BIG" else "🟢"
     text = (
-        f"‼️ <b>PERIOD NO - {short_p}</b>\n\n"
-        f"📈 <b>{pred['betType']}</b>  ➔  <b>{pred['n1']} , {pred['n2']}</b>"
+        f"┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        f"┃  <b>{mode_title(mode)}</b>\n"
+        f"┗━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{short_p}</code>\n"
+        f"🎯 <b>𝐑𝐎𝐔𝐍𝐃 :</b> <b>{round_num} / {total_rounds}</b>\n\n"
+        f"{side_icon} <b>𝐏𝐑𝐄𝐃𝐈𝐂𝐓𝐈𝐎𝐍 :</b> <b>{pred['betType']}</b>\n"
+        f"🎲 <b>𝐍𝐔𝐌𝐁𝐄𝐑𝐒 :</b> <b>{pred['n1']} , {pred['n2']}</b>"
     )
     try:
         await asyncio.wait_for(
-            bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML"),
+            bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=build_stop_kb(),
+            ),
             timeout=8,
         )
         return True
     except Exception as e:
-        logger.warning("Prediction send failed for chat %s: %s", chat_id, e)
+        logger.warning("Failed to send prediction to %s: %s", chat_id, e)
         return False
 
 
-# ==============================================================================
-# SESSION START / STOP & LIVE PREDICTION LOOP
-# ==============================================================================
-async def start_channel_session(app: Application, ch_key: str):
-    if ch_key not in channels_db:
+async def send_final_summary(bot, chat_id: int, sess: dict, reason: str):
+    total = sess["wins"] + sess["losses"]
+    rate = f"{round((sess['wins'] / total) * 100)}%" if total > 0 else "0%"
+    text = (
+        f"┏━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        f"┃  <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄𝐃</b>\n"
+        f"┗━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
+        f"📌 <b>𝐌𝐎𝐃𝐄 :</b> <b>{mode_title(sess['mode'])}</b>\n"
+        f"🏁 <b>𝐒𝐓𝐀𝐓𝐔𝐒 :</b> <b>{reason}</b>\n\n"
+        f"✅ <b>𝐖𝐈𝐍𝐒 :</b> <b>{sess['wins']}</b>\n"
+        f"🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓𝐒 :</b> <b>{sess['jackpots']}</b>\n"
+        f"❌ <b>𝐋𝐎𝐒𝐒𝐄𝐒 :</b> <b>{sess['losses']}</b>\n"
+        f"📊 <b>𝐖𝐈𝐍 𝐑𝐀𝐓𝐄 :</b> <b>{rate}</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔁 𝐍𝐄𝐖 𝐒𝐄𝐒𝐒𝐈𝐎𝐍", callback_data="home_menu")]
+    ])
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
+async def user_prediction_loop(app: Application, user_id: int):
+    sess = user_sessions.get(user_id)
+    if not sess:
         return
-    cfg = channels_db[ch_key]
-    ensure_runtime(ch_key)
-    rt = runtime_state[ch_key]
 
-    cfg["running"] = True
-    rt["active_pred"] = None
-    rt["wins"] = 0
-    rt["losses"] = 0
-    rt["jackpots"] = 0
-    rt["streak"] = 0
-    rt["consec_losses"] = 0
-    rt["total_sent"] = 0
+    chat_id = sess["chat_id"]
+    mode = sess["mode"]
+    target_rounds = sess["rounds"]
 
-    chat_id = cfg["chat_id"]
+    await asyncio.sleep(0.6)
 
-    asyncio.create_task(send_session_intro_stickers(app.bot, chat_id))
-
-    if rt["task"] is None or rt["task"].done():
-        rt["task"] = asyncio.create_task(channel_prediction_loop(app, ch_key))
-        logger.info("[%s] Prediction loop started for chat %s", ch_key, chat_id)
-
-
-async def stop_channel_session(app: Application, ch_key: str, send_close_sticker: bool = True):
-    if ch_key not in channels_db:
-        return
-    cfg = channels_db[ch_key]
-    ensure_runtime(ch_key)
-    rt = runtime_state[ch_key]
-
-    was_running = cfg.get("running", False)
-    cfg["running"] = False
-    rt["active_pred"] = None
-
-    if rt["task"] and not rt["task"].done():
-        rt["task"].cancel()
-        rt["task"] = None
-
-    if was_running and send_close_sticker:
-        chat_id = cfg["chat_id"]
-        asyncio.create_task(send_sticker(app.bot, chat_id, "section_close", "🛑 <b>SESSION CLOSED</b>"))
-
-
-async def channel_prediction_loop(app: Application, ch_key: str):
-    cfg = channels_db[ch_key]
-    rt = runtime_state[ch_key]
-    chat_id = cfg["chat_id"]
-
-    await asyncio.sleep(0.8)
-
-    while cfg.get("running"):
+    while sess.get("active"):
         try:
-            lst = await get_history_singleflight(max_age=1.5)
-            if lst:
-                latest_issue = get_issue_str(lst[0])
+            rows = await fetch_mode_history(mode, max_age=1.5)
+            if rows:
+                latest_issue = get_issue(rows[0])
                 if latest_issue.isdigit():
                     next_period = str(int(latest_issue) + 1)
 
-                    active = rt["active_pred"]
-                    if active:
-                        hit = next((x for x in lst if get_issue_str(x) == active["period"]), None)
-                        num = get_number_int(hit) if hit else None
-                        if hit and num is not None and active["period"] not in rt["resolved_periods"]:
-                            rt["resolved_periods"].add(active["period"])
-                            if len(rt["resolved_periods"]) > 400:
-                                rt["resolved_periods"] = set(list(rt["resolved_periods"])[-200:])
-
+                    active_pred = sess.get("current_pred")
+                    if active_pred:
+                        hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
+                        num = get_num(hit) if hit else None
+                        if hit and num is not None and active_pred["period"] not in sess["resolved"]:
+                            sess["resolved"].add(active_pred["period"])
                             actual_side = "BIG" if num >= 5 else "SMALL"
-                            is_jp = (num == active["n1"] or num == active["n2"])
-                            hit_side = (active["betType"] == actual_side)
+                            is_jp = (num == active_pred["n1"] or num == active_pred["n2"])
+                            is_win = (active_pred["betType"] == actual_side)
 
                             if is_jp:
-                                rt["jackpots"] += 1
-                                rt["wins"] += 1
-                                rt["streak"] += 1
-                                rt["consec_losses"] = 0
-                                asyncio.create_task(send_sticker(app.bot, chat_id, "jackpot", "🎰 <b>JACKPOT WIN!</b>"))
-                            elif hit_side:
-                                rt["wins"] += 1
-                                rt["streak"] += 1
-                                rt["consec_losses"] = 0
-                                asyncio.create_task(send_sticker(app.bot, chat_id, "win", "✅ <b>WIN!</b>"))
-                            else:
-                                rt["losses"] += 1
-                                rt["streak"] = 0
-                                rt["consec_losses"] += 1
+                                sess["jackpots"] += 1
+                                sess["wins"] += 1
+                                sess["streak"] += 1
+                                sess["consec_losses"] = 0
                                 asyncio.create_task(
-                                    send_sticker(
-                                        app.bot,
-                                        chat_id,
-                                        "loss",
-                                        "⚠️ <b>LOSS</b>",
-                                    )
+                                    send_sticker_safe(app.bot, chat_id, "jackpot", "🎰 <b>𝐉𝐀𝐂𝐊𝐏𝐎𝐓 𝐖𝐈𝐍!</b>")
+                                )
+                            elif is_win:
+                                sess["wins"] += 1
+                                sess["streak"] += 1
+                                sess["consec_losses"] = 0
+                                asyncio.create_task(
+                                    send_sticker_safe(app.bot, chat_id, "win", "✅ <b>𝐖𝐈𝐍!</b>")
+                                )
+                            else:
+                                sess["losses"] += 1
+                                sess["streak"] = 0
+                                sess["consec_losses"] += 1
+                                asyncio.create_task(
+                                    send_sticker_safe(app.bot, chat_id, "loss", "⚠️ <b>𝐋𝐎𝐒𝐒</b>")
                                 )
 
-                            rt["active_pred"] = None
-                            await asyncio.sleep(0.3)
+                            sess["current_pred"] = None
+                            await asyncio.sleep(0.35)
 
-                            limit = cfg.get("auto_stop_count", 0)
-                            if limit > 0 and rt["total_sent"] >= limit:
-                                await stop_channel_session(app, ch_key, send_close_sticker=True)
+                            if sess["sent_count"] >= target_rounds:
+                                sess["active"] = False
+                                await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐂𝐋𝐎𝐒𝐄𝐃</b>")
+                                await send_final_summary(app.bot, chat_id, sess, "𝐀𝐋𝐋 𝐑𝐎𝐔𝐍𝐃𝐒 𝐃𝐎𝐍𝐄")
                                 return
 
                     if (
-                        cfg.get("running")
-                        and rt["active_pred"] is None
-                        and next_period not in rt["posted_periods"]
-                        and next_period not in rt["resolved_periods"]
+                        sess.get("active")
+                        and sess.get("current_pred") is None
+                        and sess["sent_count"] < target_rounds
+                        and next_period not in sess["posted"]
+                        and next_period not in sess["resolved"]
                     ):
-                        pred = ultra_precision_analyze(
-                            lst,
+                        pred = analyze_history(
+                            rows,
                             next_period,
-                            rt["consec_losses"],
-                            rt["streak"],
+                            sess["consec_losses"],
+                            sess["streak"],
                         )
-                        sent = await post_prediction(app.bot, chat_id, pred)
-                        if sent:
-                            rt["active_pred"] = pred
-                            rt["posted_periods"].add(next_period)
-                            if len(rt["posted_periods"]) > 400:
-                                rt["posted_periods"] = set(list(rt["posted_periods"])[-200:])
-                            rt["total_sent"] += 1
+                        round_idx = sess["sent_count"] + 1
+                        ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
+                        if ok:
+                            sess["current_pred"] = pred
+                            sess["posted"].add(next_period)
+                            sess["sent_count"] += 1
 
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.warning(f"[{ch_key}] Loop error: {e}")
+            logger.warning("Loop error for user %s: %s", user_id, e)
 
         await asyncio.sleep(1.2)
 
 
-# ==============================================================================
-# BACKGROUND SCHEDULER (IST TIME)
-# ==============================================================================
-async def scheduler_watcher(app: Application):
-    while True:
-        try:
-            now_ist = datetime.now(IST)
-            hhmm = now_ist.strftime("%H:%M")
-            day_slot = f"{now_ist.strftime('%Y-%m-%d')}_{hhmm}"
+async def stop_user_session(app: Application, user_id: int, send_summary: bool = True):
+    sess = user_sessions.get(user_id)
+    if not sess:
+        return
+    was_active = sess.get("active", False)
+    sess["active"] = False
+    sess["current_pred"] = None
 
-            for ch_key, cfg in list(channels_db.items()):
-                ensure_runtime(ch_key)
-                rt = runtime_state[ch_key]
-                schedules = cfg.get("schedules", [])
+    task = sess.get("task")
+    if task and not task.done():
+        task.cancel()
+        sess["task"] = None
 
-                if (
-                    not cfg.get("running")
-                    and hhmm in schedules
-                    and day_slot not in rt["triggered_slots"]
-                ):
-                    rt["triggered_slots"].add(day_slot)
-                    asyncio.create_task(start_channel_session(app, ch_key))
-        except Exception:
-            pass
-        await asyncio.sleep(2.0)
+    if was_active and send_summary:
+        chat_id = sess["chat_id"]
+        await send_sticker_safe(app.bot, chat_id, "section_close", "🛑 <b>𝐒𝐄𝐒𝐒𝐈𝐎𝐍 𝐒𝐓𝐎𝐏𝐏𝐄𝐃</b>")
+        await send_final_summary(app.bot, chat_id, sess, "𝐒𝐓𝐎𝐏𝐏𝐄𝐃 𝐁𝐘 𝐔𝐒𝐄𝐑")
 
 
+async def launch_user_session(app: Application, user_id: int, chat_id: int, mode: str, rounds: int):
+    await stop_user_session(app, user_id, send_summary=False)
+
+    sess = {
+        "user_id": user_id,
+        "chat_id": chat_id,
+        "mode": mode,
+        "rounds": rounds,
+        "active": True,
+        "sent_count": 0,
+        "wins": 0,
+        "losses": 0,
+        "jackpots": 0,
+        "streak": 0,
+        "consec_losses": 0,
+        "current_pred": None,
+        "posted": set(),
+        "resolved": set(),
+        "task": None,
+    }
+    user_sessions[user_id] = sess
+
+    asyncio.create_task(send_intro_stickers(app.bot, chat_id))
+    sess["task"] = asyncio.create_task(user_prediction_loop(app, user_id))
+
+
 # ==============================================================================
-# BUTTON-BASED UI MENUS
+# BOLD DARK INTERFACE MENUS
 # ==============================================================================
-def build_dashboard_text() -> str:
-    now_str = datetime.now(IST).strftime("%I:%M %p IST")
-    active_count = sum(1 for c in channels_db.values() if c.get("running"))
-    total_count = len(channels_db)
+def build_welcome_text(user_id: int) -> str:
+    now_ist = datetime.now(IST).strftime("%I:%M %p IST")
+    active_sess = user_sessions.get(user_id)
+    active_line = (
+        f"🟢 <b>𝐀𝐂𝐓𝐈𝐕𝐄 :</b> <b>{mode_title(active_sess['mode'])}</b> "
+        f"(<code>{active_sess['sent_count']}/{active_sess['rounds']}</code>)\n"
+        if active_sess and active_sess.get("active")
+        else "⚫ <b>𝐒𝐓𝐀𝐓𝐔𝐒 :</b> <b>𝐈𝐃𝐋𝐄</b>\n"
+    )
     return (
-        "🔥 <b>IGNIS PREDICTION CONTROL PANEL</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🕒 <b>Time:</b> <code>{now_str}</code>\n"
-        f"📢 <b>Total Channels:</b> <code>{total_count}</code>\n"
-        f"🟢 <b>Live Sessions:</b> <code>{active_count}</code>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Channel select karein ya naya channel choose karke add karein:"
+        f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        f"┃  🖤 <b>𝐈𝐆𝐍𝐈𝐒 𝐃𝐀𝐑𝐊 𝐁𝐎𝐀𝐑𝐃</b>  🖤\n"
+        f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
+        f"🕒 <b>𝐓𝐈𝐌𝐄 :</b> <code>{now_ist}</code>\n"
+        f"{active_line}\n"
+        f"👇 <b>𝐒𝐄𝐋𝐄𝐂𝐓 𝐖𝐈𝐍𝐆𝐎 𝐌𝐎𝐃𝐄 𝐓𝐎 𝐏𝐋𝐀𝐘 :</b>"
     )
 
 
-def build_dashboard_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for ch_key, cfg in channels_db.items():
-        status_dot = "🟢" if cfg.get("running") else "🔴"
-        title = cfg.get("title") or str(cfg.get("chat_id"))
-        sched_cnt = len(cfg.get("schedules", []))
-        rows.append([
-            InlineKeyboardButton(
-                f"{status_dot} {title} ({sched_cnt} Times)",
-                callback_data=f"ch_open|{ch_key}",
-            )
-        ])
-
-    rows.append([InlineKeyboardButton("➕ Choose & Add Channel", callback_data="ch_add")])
-    rows.append([
-        InlineKeyboardButton("▶️ Start All", callback_data="all_start"),
-        InlineKeyboardButton("⏹ Stop All", callback_data="all_stop"),
-    ])
-    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="dash_home")])
-    return InlineKeyboardMarkup(rows)
-
-
-def build_channel_panel_text(ch_key: str) -> str:
-    cfg = channels_db[ch_key]
-    ensure_runtime(ch_key)
-    rt = runtime_state[ch_key]
-
-    status = "🟢 RUNNING LIVE" if cfg.get("running") else "🔴 STOPPED"
-    schedules = sorted(cfg.get("schedules", []))
-    sched_text = ", ".join(f"<code>{t}</code>" for t in schedules) if schedules else "<i>None set</i>"
-    limit = cfg.get("auto_stop_count", 0)
-    limit_text = "Unlimited" if limit == 0 else f"{limit} Rounds"
-
-    total_resolved = rt["wins"] + rt["losses"]
-    win_rate = f"{round((rt['wins'] / total_resolved) * 100)}%" if total_resolved > 0 else "--%"
-
-    return (
-        f"📡 <b>CHANNEL PANEL</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏷 <b>Channel:</b> {cfg.get('title')}\n"
-        f"⚡ <b>Status:</b> <b>{status}</b>\n"
-        f"⏰ <b>Schedules (IST):</b> {sched_text}\n"
-        f"🎯 <b>Limit:</b> <code>{limit_text}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ Wins: <b>{rt['wins']}</b> | 🎰 Jackpot: <b>{rt['jackpots']}</b> | ❌ Loss: <b>{rt['losses']}</b>\n"
-        f"📈 Win Rate: <b>{win_rate}</b>"
-    )
-
-
-def build_channel_panel_kb(ch_key: str) -> InlineKeyboardMarkup:
-    cfg = channels_db[ch_key]
-    running = cfg.get("running", False)
-
-    toggle_btn = (
-        InlineKeyboardButton("⏹ Stop Session", callback_data=f"ch_stop|{ch_key}")
-        if running
-        else InlineKeyboardButton("▶️ Start Now", callback_data=f"ch_start|{ch_key}")
-    )
-
-    return InlineKeyboardMarkup([
-        [toggle_btn],
+def build_mode_kb(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
         [
-            InlineKeyboardButton("⏰ Select Time", callback_data=f"tm_pick_hr|{ch_key}"),
-            InlineKeyboardButton("🗑 Manage Times", callback_data=f"tm_manage|{ch_key}"),
-        ],
-        [InlineKeyboardButton("🎯 Round Limit", callback_data=f"lim_menu|{ch_key}")],
-        [
-            InlineKeyboardButton("🗑 Remove Channel", callback_data=f"ch_del|{ch_key}"),
-            InlineKeyboardButton("⬅️ Back", callback_data="dash_home"),
-        ],
-    ])
-
-
-def build_hour_picker_kb(ch_key: str) -> InlineKeyboardMarkup:
-    rows = []
-    row = []
-    for h in range(24):
-        hh = f"{h:02d}"
-        ampm = datetime.strptime(hh, "%H").strftime("%I %p")
-        row.append(InlineKeyboardButton(f"{hh}:00 ({ampm})", callback_data=f"tm_hr|{ch_key}|{hh}"))
-        if len(row) == 3:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
-    return InlineKeyboardMarkup(rows)
-
-
-def build_minute_picker_kb(ch_key: str, hh: str) -> InlineKeyboardMarkup:
-    minutes = ["00", "05", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55"]
-    rows = []
-    row = []
-    for mm in minutes:
-        row.append(InlineKeyboardButton(f"🕒 {hh}:{mm}", callback_data=f"tm_save|{ch_key}|{hh}:{mm}"))
-        if len(row) == 3:
-            rows.append(row)
-            row = []
-    rows.append([InlineKeyboardButton("⬅️ Change Hour", callback_data=f"tm_pick_hr|{ch_key}")])
-    return InlineKeyboardMarkup(rows)
-
-
-def build_manage_times_kb(ch_key: str) -> InlineKeyboardMarkup:
-    schedules = sorted(channels_db[ch_key].get("schedules", []))
-    rows = []
-    for t in schedules:
-        rows.append([InlineKeyboardButton(f"❌ Delete {t} IST", callback_data=f"tm_del|{ch_key}|{t}")])
-    rows.append([InlineKeyboardButton("➕ Add Time", callback_data=f"tm_pick_hr|{ch_key}")])
-    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
-    return InlineKeyboardMarkup(rows)
-
-
-def build_limit_kb(ch_key: str) -> InlineKeyboardMarkup:
-    options = [
-        ("♾ Unlimited", 0),
-        ("5 Rounds", 5),
-        ("10 Rounds", 10),
-        ("15 Rounds", 15),
-        ("20 Rounds", 20),
-        ("30 Rounds", 30),
+            InlineKeyboardButton("⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂", callback_data="pick_mode|30S"),
+            InlineKeyboardButton("🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍", callback_data="pick_mode|1M"),
+        ]
     ]
-    rows = []
-    row = []
-    for label, val in options:
-        row.append(InlineKeyboardButton(label, callback_data=f"lim_set|{ch_key}|{val}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    rows.append([InlineKeyboardButton("⬅️ Back", callback_data=f"ch_open|{ch_key}")])
+    sess = user_sessions.get(user_id)
+    if sess and sess.get("active"):
+        rows.append([InlineKeyboardButton("⏹ 𝐒𝐓𝐎𝐏 𝐂𝐔𝐑𝐑𝐄𝐍𝐓 𝐒𝐄𝐒𝐒𝐈𝐎𝐍", callback_data="sess_stop")])
+    rows.append([InlineKeyboardButton("📡 𝐅𝐄𝐄𝐃 𝐒𝐓𝐀𝐓𝐔𝐒", callback_data="feed_status")])
     return InlineKeyboardMarkup(rows)
 
 
+def build_rounds_text(mode: str) -> str:
+    return (
+        f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
+        f"┃  <b>{mode_title(mode)}</b>\n"
+        f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
+        f"🎯 <b>𝐒𝐄𝐋𝐄𝐂𝐓 𝐓𝐎𝐓𝐀𝐋 𝐑𝐎𝐔𝐍𝐃𝐒 :</b>\n"
+        f"▪️ <b>𝟓 𝐑𝐎𝐔𝐍𝐃𝐒</b> — 𝐐𝐮𝐢𝐜𝐤 𝐒𝐞𝐬𝐬𝐢𝐨𝐧\n"
+        f"▪️ <b>𝟏𝟎 𝐑𝐎𝐔𝐍𝐃𝐒</b> — 𝐒𝐭𝐚𝐧𝐝𝐚𝐫𝐝 𝐒𝐞𝐬𝐬𝐢𝐨𝐧\n"
+        f"▪️ <b>𝟐𝟎 𝐑𝐎𝐔𝐍𝐃𝐒</b> — 𝐄𝐱𝐭𝐞𝐧𝐝𝐞𝐝 𝐒𝐞𝐬𝐬𝐢𝐨𝐧"
+    )
+
+
+def build_rounds_kb(mode: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("5️⃣ 𝟓 𝐑𝐎𝐔𝐍𝐃𝐒", callback_data=f"pick_rounds|{mode}|5"),
+            InlineKeyboardButton("🔟 𝟏𝟎 𝐑𝐎𝐔𝐍𝐃𝐒", callback_data=f"pick_rounds|{mode}|10"),
+        ],
+        [InlineKeyboardButton("🔢 𝟐𝟎 𝐑𝐎𝐔𝐍𝐃𝐒", callback_data=f"pick_rounds|{mode}|20")],
+        [InlineKeyboardButton("⬅️ 𝐁𝐀𝐂𝐊", callback_data="home_menu")],
+    ])
+
+
 # ==============================================================================
-# HANDLERS
+# COMMAND & CALLBACK HANDLERS
 # ==============================================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text("❌ Unauthorized access.")
+    if not is_allowed_user(update) or not update.message:
         return
-    admin_ui_state["awaiting_channel"] = False
+    uid = update.effective_user.id
     await update.message.reply_text(
-        build_dashboard_text(),
+        build_welcome_text(uid),
         parse_mode="HTML",
-        reply_markup=build_dashboard_kb(),
+        reply_markup=build_mode_kb(uid),
     )
 
 
-async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed_user(update) or not update.message:
         return
-    rows = list(latest_history_cache)
-    latest = get_issue_str(rows[0]) if rows else "N/A"
-    await update.message.reply_text(
-        "🔎 <b>BOT DIAGNOSTICS</b>\n"
-        f"API: <code>{last_api_error}</code>\n"
-        f"Cached rows: <code>{len(rows)}</code>\n"
-        f"Latest issue: <code>{latest}</code>\n"
-        f"Channels: <code>{len(channels_db)}</code>\n"
-        f"Running: <code>{sum(bool(c.get('running')) for c in channels_db.values())}</code>",
-        parse_mode="HTML",
+    text = (
+        f"📡 <b>𝐅𝐄𝐄𝐃 𝐃𝐈𝐀𝐆𝐍𝐎𝐒𝐓𝐈𝐂𝐒</b>\n\n"
+        f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
+        f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
     )
+    await update.message.reply_text(text, parse_mode="HTML")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not is_admin(update):
+    if not query or not is_allowed_user(update):
         return
     try:
         await query.answer()
     except Exception:
         pass
 
-    parts = query.data.split("|")
+    uid = update.effective_user.id
+    chat_id = query.message.chat_id if query.message else uid
+    parts = (query.data or "").split("|")
     action = parts[0]
 
-    if action == "dash_home":
-        admin_ui_state["awaiting_channel"] = False
-        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
-    elif action == "ch_add":
-        admin_ui_state["awaiting_channel"] = True
-        await query.message.reply_text(
-            "📢 <b>DIRECT CHANNEL SELECTION</b>\n\n"
-            "1. Pehle bot ko apne channel mein <b>Admin</b> banayein.\n"
-            "2. Neeche <b>Choose Telegram Channel</b> button dabayein aur apna channel choose karein.",
-            parse_mode="HTML",
-            reply_markup=build_channel_picker_kb(),
-        )
-    elif action == "ch_open":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
-    elif action == "ch_start":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            channels_db[ch_key]["running"] = True
-            asyncio.create_task(start_channel_session(context.application, ch_key))
-            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
-    elif action == "ch_stop":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            channels_db[ch_key]["running"] = False
-            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-            await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
-    elif action == "ch_del":
-        ch_key = parts[1]
-        if ch_key in channels_db:
-            await stop_channel_session(context.application, ch_key, send_close_sticker=False)
-            del channels_db[ch_key]
-            runtime_state.pop(ch_key, None)
-            save_channels()
-        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
-    elif action == "tm_pick_hr":
-        ch_key = parts[1]
-        await safe_edit_message(query, "⏰ <b>STEP 1: SELECT HOUR (IST)</b>", build_hour_picker_kb(ch_key))
-    elif action == "tm_hr":
-        ch_key, hh = parts[1], parts[2]
-        await safe_edit_message(query, f"⏰ <b>STEP 2: SELECT MINUTE FOR {hh}:XX IST</b>", build_minute_picker_kb(ch_key, hh))
-    elif action == "tm_save":
-        ch_key, hhmm = parts[1], parts[2]
-        if ch_key in channels_db:
-            scheds = channels_db[ch_key].setdefault("schedules", [])
-            if hhmm not in scheds:
-                scheds.append(hhmm)
-                scheds.sort()
-                save_channels()
-            await safe_edit_message(query, f"✅ <b>Saved: {hhmm} IST</b>\n\n" + build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
-    elif action == "tm_manage":
-        ch_key = parts[1]
-        await safe_edit_message(query, "🗓 <b>MANAGE SCHEDULES</b>", build_manage_times_kb(ch_key))
-    elif action == "tm_del":
-        ch_key, hhmm = parts[1], parts[2]
-        if ch_key in channels_db and hhmm in channels_db[ch_key].get("schedules", []):
-            channels_db[ch_key]["schedules"].remove(hhmm)
-            save_channels()
-        await safe_edit_message(query, "🗓 <b>MANAGE SCHEDULES</b>", build_manage_times_kb(ch_key))
-    elif action == "lim_menu":
-        ch_key = parts[1]
-        await safe_edit_message(query, "🎯 <b>SELECT ROUND LIMIT</b>", build_limit_kb(ch_key))
-    elif action == "lim_set":
-        ch_key, val = parts[1], int(parts[2])
-        if ch_key in channels_db:
-            channels_db[ch_key]["auto_stop_count"] = val
-            save_channels()
-        await safe_edit_message(query, build_channel_panel_text(ch_key), build_channel_panel_kb(ch_key))
-    elif action == "all_start":
-        for ch_key in list(channels_db.keys()):
-            channels_db[ch_key]["running"] = True
-            asyncio.create_task(start_channel_session(context.application, ch_key))
-        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
-    elif action == "all_stop":
-        for ch_key in list(channels_db.keys()):
-            channels_db[ch_key]["running"] = False
-            asyncio.create_task(stop_channel_session(context.application, ch_key, send_close_sticker=True))
-        await safe_edit_message(query, build_dashboard_text(), build_dashboard_kb())
+    if action == "home_menu":
+        await safe_edit(query, build_welcome_text(uid), build_mode_kb(uid))
 
+    elif action == "pick_mode" and len(parts) >= 2:
+        mode = parts[1]
+        if mode in WINGO_URLS:
+            await safe_edit(query, build_rounds_text(mode), build_rounds_kb(mode))
 
-async def on_chat_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update) or not update.message or not update.message.chat_shared:
-        return
-
-    shared = update.message.chat_shared
-    if shared.request_id != CHANNEL_PICK_REQUEST_ID:
-        return
-
-    chat_id = shared.chat_id
-    title = shared.title or (f"@{shared.username}" if shared.username else f"Channel {chat_id}")
-
-    try:
-        chat_obj = await context.bot.get_chat(chat_id)
-        if chat_obj.title:
-            title = chat_obj.title
-        me = await context.bot.get_me()
-        member = await context.bot.get_chat_member(chat_id, me.id)
-        if member.status not in ("administrator", "creator"):
-            admin_ui_state["awaiting_channel"] = False
-            await update.message.reply_text(
-                f"⚠️ Bot <b>{title}</b> mein <b>Admin</b> nahi hai! Pehle admin banayein, phir dobara choose karein.",
-                parse_mode="HTML",
-                reply_markup=ReplyKeyboardRemove(),
-            )
+    elif action == "pick_rounds" and len(parts) >= 3:
+        mode = parts[1]
+        try:
+            rounds = int(parts[2])
+        except ValueError:
             return
-    except Exception as e:
-        admin_ui_state["awaiting_channel"] = False
-        await update.message.reply_text(
-            f"❌ Channel verify nahi ho paya: <code>{e}</code>",
-            parse_mode="HTML",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return
-
-    ch_key = str(chat_id)
-    channels_db[ch_key] = {
-        "chat_id": chat_id,
-        "title": title,
-        "schedules": channels_db.get(ch_key, {}).get("schedules", []),
-        "auto_stop_count": channels_db.get(ch_key, {}).get("auto_stop_count", 0),
-        "running": False,
-    }
-    ensure_runtime(ch_key)
-    save_channels()
-    admin_ui_state["awaiting_channel"] = False
-
-    await update.message.reply_text(
-        f"✅ <b>{title}</b> direct select karke save ho gaya!",
-        parse_mode="HTML",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    await update.message.reply_text(
-        build_channel_panel_text(ch_key),
-        parse_mode="HTML",
-        reply_markup=build_channel_panel_kb(ch_key),
-    )
-
-
-async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update) or not update.message:
-        return
-
-    text = (update.message.text or "").strip()
-    if admin_ui_state["awaiting_channel"]:
-        if text == "❌ Cancel Selection":
-            admin_ui_state["awaiting_channel"] = False
-            await update.message.reply_text(
-                "❌ Channel selection cancelled.",
-                reply_markup=ReplyKeyboardRemove(),
+        if mode in WINGO_URLS and rounds in (5, 10, 20):
+            await safe_edit(
+                query,
+                f"🚀 <b>𝐋𝐀𝐔𝐍𝐂𝐇𝐈𝐍𝐆 {mode_title(mode)}</b>\n"
+                f"🎯 <b>𝐑𝐎𝐔𝐍𝐃𝐒 :</b> <b>{rounds}</b>\n"
+                f"⏳ <i>𝐏𝐫𝐞𝐩𝐚𝐫𝐢𝐧𝐠 𝐥𝐢𝐯𝐞 𝐛𝐨𝐚𝐫𝐝...</i>",
             )
-            await update.message.reply_text(
-                build_dashboard_text(),
-                parse_mode="HTML",
-                reply_markup=build_dashboard_kb(),
-            )
-            return
+            await launch_user_session(context.application, uid, chat_id, mode, rounds)
 
-        await update.message.reply_text(
-            "⚠️ Link/username type karne ke bajay neeche <b>Choose Telegram Channel</b> button dabayein aur channel direct select karein.",
-            parse_mode="HTML",
-            reply_markup=build_channel_picker_kb(),
+    elif action == "sess_stop":
+        await stop_user_session(context.application, uid, send_summary=True)
+        await safe_edit(query, build_welcome_text(uid), build_mode_kb(uid))
+
+    elif action == "feed_status":
+        text = (
+            f"📡 <b>𝐅𝐄𝐄𝐃 𝐒𝐓𝐀𝐓𝐔𝐒</b>\n\n"
+            f"⚡ <b>30S :</b> <code>{api_status['30S']}</code>\n"
+            f"🔥 <b>1M :</b> <code>{api_status['1M']}</code>"
         )
-
-
-async def on_sticker_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_admin(update) and update.message and update.message.sticker:
-        await update.message.reply_text(
-            f"🎯 <b>Sticker File ID:</b>\n<code>{update.message.sticker.file_id}</code>",
-            parse_mode="HTML",
-        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ 𝐁𝐀𝐂𝐊", callback_data="home_menu")]])
+        await safe_edit(query, text, kb)
 
 
 # ==============================================================================
-# WEB SERVER + TELEGRAM BOT RUNNER
+# SERVER + POLLING RUNNER
 # ==============================================================================
 async def health_handler(request):
-    return web.Response(text="OK - Bot is running")
+    return web.Response(text="OK - Ignis DM Bot Running")
 
 
 async def run_all():
     global http_session
-    load_channels()
 
     connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300, family=socket.AF_INET)
     http_session = aiohttp.ClientSession(connector=connector)
@@ -1094,11 +718,8 @@ async def run_all():
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("debug", cmd_debug))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.StatusUpdate.CHAT_SHARED, on_chat_shared))
-    app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker_debug))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
     app.add_error_handler(error_handler)
 
     web_app = web.Application()
@@ -1109,10 +730,9 @@ async def run_all():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info(f"HTTP server listening on port {PORT}")
+    logger.info("HTTP health server listening on port %s", PORT)
 
-    poller_task = asyncio.create_task(shared_api_poller())
-    scheduler_task = asyncio.create_task(scheduler_watcher(app))
+    poller_task = asyncio.create_task(background_poller())
 
     await app.initialize()
     await app.start()
@@ -1126,16 +746,15 @@ async def run_all():
             error_callback=lambda exc: None,
         )
     except Exception as e:
-        logger.warning(f"Initial polling note: {e}")
+        logger.warning("Polling start note: %s", e)
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
         poller_task.cancel()
-        scheduler_task.cancel()
-        for ch_key in list(channels_db.keys()):
-            await stop_channel_session(app, ch_key, send_close_sticker=False)
+        for uid in list(user_sessions.keys()):
+            await stop_user_session(app, uid, send_summary=False)
         if app.updater.running:
             await app.updater.stop()
         await app.stop()
