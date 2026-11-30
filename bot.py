@@ -4,10 +4,10 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -44,9 +44,14 @@ WINGO_URLS = {
     ).strip(),
 }
 
+# Initial 4-digit period counter (can be updated anytime via /period 0779)
+INITIAL_4DIGIT = {
+    "30S": int(re.sub(r"\D", "", os.getenv("START_4D_30S", "779")) or "779"),
+    "1M": int(re.sub(r"\D", "", os.getenv("START_4D_1M", "779")) or "779"),
+}
+
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
-IST = ZoneInfo("Asia/Kolkata")
 
 STICKERS = {
     "section_start":  "CAACAgUAAxkBAAEk_L5rCWIiKMi5gTfO10JREepZX4TbWwACDxcAAh4N-VVs0smbnu8j3j0E",
@@ -72,6 +77,12 @@ history_updated_at: dict[str, float] = {"30S": 0.0, "1M": 0.0}
 api_status: dict[str, str] = {"30S": "Not checked", "1M": "Not checked"}
 fetch_locks: dict[str, asyncio.Lock] = {"30S": asyncio.Lock(), "1M": asyncio.Lock()}
 
+# Next 4-digit period number to post for each mode
+next_4digit_counter: dict[str, int] = {
+    "30S": INITIAL_4DIGIT["30S"],
+    "1M": INITIAL_4DIGIT["1M"],
+}
+
 # user_id -> active/last session state
 user_sessions: dict[int, dict] = {}
 
@@ -89,34 +100,8 @@ def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
-def get_issue(item: dict) -> str:
-    for k in ("issueNumber", "issue", "period"):
-        v = item.get(k)
-        if v is not None and str(v).strip().isdigit():
-            return str(v).strip()
-    return ""
-
-
-def get_num(item: dict):
-    for k in ("number", "openNumber"):
-        v = item.get(k)
-        if v is not None:
-            try:
-                n = int(str(v).strip())
-                if 0 <= n <= 9:
-                    return n
-            except ValueError:
-                pass
-    return None
-
-
-def get_slot_period(mode: str, offset_slots: int = 0) -> str:
-    now_ist = datetime.now(IST)
-    step_sec = 30 if mode == "30S" else 60
-    secs = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
-    slot = (secs // step_sec) + offset_slots + 1
-    slot = max(1, slot)
-    return f"{now_ist.strftime('%Y%m%d')}10001{slot:04d}"
+def format_4d(num_val: int) -> str:
+    return f"{max(0, int(num_val)) % 10000:04d}"
 
 
 async def safe_edit(query, text: str, reply_markup=None):
@@ -147,9 +132,30 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 # ==============================================================================
 # PREDICTION ENGINE
 # ==============================================================================
+def get_issue(item: dict) -> str:
+    for k in ("issueNumber", "issue", "period"):
+        v = item.get(k)
+        if v is not None and str(v).strip().isdigit():
+            return str(v).strip()
+    return ""
+
+
+def get_num(item: dict):
+    for k in ("number", "openNumber"):
+        v = item.get(k)
+        if v is not None:
+            try:
+                n = int(str(v).strip())
+                if 0 <= n <= 9:
+                    return n
+            except ValueError:
+                pass
+    return None
+
+
 def analyze_history(
     raw_list: list,
-    next_period: str,
+    period_4d: str,
     consec_losses: int,
     last_pred_side: str | None = None,
 ) -> dict:
@@ -179,7 +185,7 @@ def analyze_history(
             pred_side = dominant_side
 
     try:
-        p_tail = int(next_period[-1])
+        p_tail = int(period_4d[-1])
     except Exception:
         p_tail = 1
     n1 = (last_num + (p_tail if p_tail else 1)) % 10
@@ -193,7 +199,7 @@ def analyze_history(
         n2 = (n2 + 1) % 10
 
     return {
-        "period": next_period,
+        "period": period_4d,
         "betType": pred_side,
         "n1": n1,
         "n2": n2,
@@ -336,13 +342,13 @@ async def send_prediction_card(
     total_rounds: int,
 ) -> bool:
     side_icon = "🔴" if pred["betType"] == "BIG" else "🟢"
-    last4_period = html.escape(str(pred["period"])[-4:].zfill(4))
+    safe_period = html.escape(str(pred["period"])[-4:].zfill(4))
     text = (
         f"┏━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
         f"┃  <b>{BOT_NAME}</b>\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
         f"📌 <b>𝐌𝐎𝐃𝐄 :</b> <b>{mode_title(mode)}</b>\n"
-        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{last4_period}</code>\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{safe_period}</code>\n"
         f"🎯 <b>𝐑𝐎𝐔𝐍𝐃 :</b> <b>{round_num} / {total_rounds}</b>\n\n"
         f"{side_icon} <b>𝐏𝐑𝐄𝐃𝐈𝐂𝐓𝐈𝐎𝐍 :</b> <b>{pred['betType']}</b>\n"
         f"🎲 <b>𝐍𝐔𝐌𝐁𝐄𝐑𝐒 :</b> <b>{pred['n1']} , {pred['n2']}</b>"
@@ -401,16 +407,14 @@ async def user_prediction_loop(app: Application, user_id: int):
     while sess.get("active"):
         try:
             rows = await fetch_mode_history(mode, max_age=1.5)
-            latest_issue = get_issue(rows[0]) if rows else ""
-
-            if latest_issue.isdigit():
-                next_period = str(int(latest_issue) + 1)
-            else:
-                next_period = get_slot_period(mode, offset_slots=sess.get("step_idx", 0))
+            period_4d = format_4d(next_4digit_counter.get(mode, 779))
 
             active_pred = sess.get("current_pred")
             if active_pred:
-                hit = next((x for x in rows if get_issue(x) == active_pred["period"]), None)
+                hit = next(
+                    (x for x in rows if get_issue(x)[-4:].zfill(4) == active_pred["period"]),
+                    None,
+                )
                 num = get_num(hit) if hit else None
 
                 if num is None and (time.monotonic() - active_pred.get("sent_at", 0.0)) >= (step_sec + 2):
@@ -447,7 +451,7 @@ async def user_prediction_loop(app: Application, user_id: int):
 
                     sess["last_pred_side"] = active_pred["betType"]
                     sess["current_pred"] = None
-                    sess["step_idx"] = sess.get("step_idx", 0) + 1
+                    next_4digit_counter[mode] = (int(active_pred["period"]) + 1) % 10000
                     await asyncio.sleep(0.3)
 
                     if sess["sent_count"] >= target_rounds:
@@ -460,12 +464,12 @@ async def user_prediction_loop(app: Application, user_id: int):
                 sess.get("active")
                 and sess.get("current_pred") is None
                 and sess["sent_count"] < target_rounds
-                and next_period not in sess["posted"]
-                and next_period not in sess["resolved"]
+                and period_4d not in sess["posted"]
+                and period_4d not in sess["resolved"]
             ):
                 pred = analyze_history(
                     rows,
-                    next_period,
+                    period_4d,
                     sess["consec_losses"],
                     sess.get("last_pred_side"),
                 )
@@ -474,7 +478,7 @@ async def user_prediction_loop(app: Application, user_id: int):
                 ok = await send_prediction_card(app.bot, chat_id, mode, pred, round_idx, target_rounds)
                 if ok:
                     sess["current_pred"] = pred
-                    sess["posted"].add(next_period)
+                    sess["posted"].add(period_4d)
                     if len(sess["posted"]) > 400:
                         sess["posted"] = set(list(sess["posted"])[-200:])
                     sess["sent_count"] += 1
@@ -516,7 +520,6 @@ async def launch_user_session(app: Application, user_id: int, chat_id: int, mode
         "rounds": rounds,
         "active": True,
         "sent_count": 0,
-        "step_idx": 0,
         "wins": 0,
         "losses": 0,
         "jackpots": 0,
@@ -602,13 +605,52 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set exact 4-digit period: /period 0779  or  /period 30S 0779"""
+    if not is_allowed_user(update) or not update.message:
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "🔢 <b>𝐔𝐒𝐀𝐆𝐄 :</b> <code>/period 0779</code> ya <code>/period 30S 0779</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    mode = "1M"
+    raw_num = args[0]
+    if len(args) >= 2 and args[0].upper() in ("30S", "1M"):
+        mode = args[0].upper()
+        raw_num = args[1]
+
+    digits = re.sub(r"\D", "", raw_num)
+    if not digits:
+        await update.message.reply_text("❌ <b>𝐈𝐍𝐕𝐀𝐋𝐈𝐃 𝐍𝐔𝐌𝐁𝐄𝐑</b>", parse_mode="HTML")
+        return
+
+    val_4d = int(digits[-4:]) % 10000
+    next_4digit_counter[mode] = val_4d
+
+    uid = update.effective_user.id
+    sess = user_sessions.get(uid)
+    if sess and sess.get("active") and sess.get("mode") == mode:
+        sess["current_pred"] = None
+        sess["posted"].clear()
+
+    await update.message.reply_text(
+        f"✅ <b>{mode_title(mode)} 𝐒𝐄𝐓</b>\n"
+        f"🔢 <b>𝐏𝐄𝐑𝐈𝐎𝐃 𝐍𝐎 :</b> <code>{val_4d:04d}</code>",
+        parse_mode="HTML",
+    )
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed_user(update) or not update.message:
         return
     text = (
         f"<b>{BOT_NAME}</b>\n\n"
-        f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code>\n"
-        f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code>"
+        f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code> · <code>{format_4d(next_4digit_counter['30S'])}</code>\n"
+        f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code> · <code>{format_4d(next_4digit_counter['1M'])}</code>"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -657,8 +699,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "feed_status":
         text = (
             f"<b>{BOT_NAME}</b>\n\n"
-            f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code>\n"
-            f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code>"
+            f"⚡ <b>30S :</b> <code>{html.escape(api_status['30S'])}</code> · <code>{format_4d(next_4digit_counter['30S'])}</code>\n"
+            f"🔥 <b>1M :</b> <code>{html.escape(api_status['1M'])}</code> · <code>{format_4d(next_4digit_counter['1M'])}</code>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ 𝐁𝐀𝐂𝐊", callback_data="home_menu")]])
         await safe_edit(query, text, kb)
@@ -688,6 +730,7 @@ async def run_all():
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("period", cmd_period))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(error_handler)
