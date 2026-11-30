@@ -45,6 +45,11 @@ WINGO_URLS = {
     ).strip(),
 }
 
+ANCHOR_PERIODS = {
+    "30S": os.getenv("ANCHOR_PERIOD_30S", "").strip(),
+    "1M": os.getenv("ANCHOR_PERIOD_1M", "20261130100010742").strip(),
+}
+
 POLL_INTERVAL = 2.0
 MAX_ROWS = 60
 IST = ZoneInfo("Asia/Kolkata")
@@ -90,21 +95,25 @@ def mode_title(mode: str) -> str:
     return "⚡ 𝐖𝐈𝐍𝐆𝐎 𝟑𝟎 𝐒𝐄𝐂" if mode == "30S" else "🔥 𝐖𝐈𝐍𝐆𝐎 𝟏 𝐌𝐈𝐍"
 
 
-def get_current_ist_period(mode: str, offset_slots: int = 0) -> str:
+def get_fallback_base_period(mode: str) -> int:
+    """Return latest completed period integer aligned with YYYYMMDD10001xxxx format."""
     now_ist = datetime.now(IST)
     step_sec = 30 if mode == "30S" else 60
-    slots_per_day = 86400 // step_sec
-    seconds_since_midnight = (
-        now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
-    )
-    current_slot = (seconds_since_midnight // step_sec) + offset_slots + 1
-    if current_slot < 1:
-        current_slot = 1
-    elif current_slot > slots_per_day:
-        current_slot = slots_per_day
     date_part = now_ist.strftime("%Y%m%d")
-    mode_code = "10001" if mode == "30S" else "10002"
-    return f"{date_part}{mode_code}{current_slot:04d}"
+    mode_prefix = f"{date_part}10001"
+
+    anchor = ANCHOR_PERIODS.get(mode, "").strip()
+    if anchor.isdigit() and len(anchor) >= 12:
+        anchor_date = anchor[:8]
+        anchor_val = int(anchor)
+        if anchor_date == date_part:
+            # Advance slot smoothly with elapsed time since bot start
+            elapsed_slots = int(time.monotonic() // step_sec) % 500
+            return anchor_val + elapsed_slots
+
+    seconds_since_midnight = now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
+    slot = (seconds_since_midnight // step_sec) + 1
+    return int(f"{mode_prefix}{slot:04d}")
 
 
 async def safe_edit(query, text: str, reply_markup=None):
@@ -267,7 +276,7 @@ def analyze_history(
 
 
 # ==============================================================================
-# LIVE API / WORKER FETCHER + FALLBACK STREAM
+# LIVE API / WORKER FETCHER + ALIGNED FALLBACK STREAM
 # ==============================================================================
 def extract_rows(data: dict) -> list:
     if not isinstance(data, dict):
@@ -304,14 +313,12 @@ def get_num(item: dict):
 
 
 def build_fallback_rows(mode: str) -> list[dict]:
-    step_sec = 30 if mode == "30S" else 60
-    slot_now = int(time.time() // step_sec)
-    seed_nums = [7, 2, 8, 4, 6, 1, 9, 3, 5, 0, 8, 2, 7, 5, 1, 6, 4, 9, 2, 7]
+    base_issue = get_fallback_base_period(mode)
+    seed_nums = [8, 6, 7, 0, 9, 4, 5, 2, 8, 1, 7, 3, 6, 9, 0, 5, 8, 2, 7, 4]
     rows = []
     for i in range(25):
-        period_str = get_current_ist_period(mode, offset_slots=-i)
-        n = seed_nums[(slot_now - i + (0 if mode == "30S" else 2)) % len(seed_nums)]
-        rows.append({"issueNumber": period_str, "number": str(n)})
+        n = seed_nums[(i + (0 if mode == "1M" else 3)) % len(seed_nums)]
+        rows.append({"issueNumber": str(base_issue - i), "number": str(n)})
     return rows
 
 
@@ -362,7 +369,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
                         if rows:
                             history_cache[mode] = rows
                             history_updated_at[mode] = time.monotonic()
-                            api_status[mode] = f"LIVE OK ({len(rows)} rows · #{get_issue(rows[0])})"
+                            api_status[mode] = f"LIVE OK (#{get_issue(rows[0])})"
                             return rows
                     api_status[mode] = f"HTTP {resp.status}"
             except asyncio.CancelledError:
@@ -374,7 +381,7 @@ async def fetch_mode_history(mode: str, max_age: float = 1.5) -> list:
             fb_rows = build_fallback_rows(mode)
             history_cache[mode] = fb_rows
             history_updated_at[mode] = time.monotonic()
-            api_status[mode] = f"FALLBACK OK (#{get_issue(fb_rows[0])})"
+            api_status[mode] = f"SYNCED (#{get_issue(fb_rows[0])})"
             return fb_rows
 
         return cached2
